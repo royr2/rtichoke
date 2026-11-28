@@ -2,7 +2,7 @@
 <html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><head>
 
 <meta charset="utf-8">
-<meta name="generator" content="quarto-1.9.37">
+<meta name="generator" content="quarto-1.10.19">
 
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
@@ -13,10 +13,13 @@
 /* Default styles provided by pandoc.
 ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
 */
-code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
-div.columns{display: flex; gap: min(4vw, 1.5em);}
-div.column{flex: auto; overflow-x: auto;}
+div.columns{display: flex; gap: 1.5em;}
+div.column{flex: auto;}
+@media screen {
+div.columns{gap: min(4vw, 1.5em);}
+div.column{overflow-x: auto;}
+}
 div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
 ul.task-list{list-style: none;}
 ul.task-list li input[type="checkbox"] {
@@ -75,10 +78,10 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <script src="../site_libs/quarto-html/tippy.umd.min.js"></script>
 <script src="../site_libs/quarto-html/anchor.min.js"></script>
 <link href="../site_libs/quarto-html/tippy.css" rel="stylesheet">
-<link href="../site_libs/quarto-html/quarto-syntax-highlighting-494df7ee9f4d3fbed323cea6af7dcc0b.css" rel="stylesheet" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-99131190c761fa326849492283a1b6ed.css" rel="stylesheet" id="quarto-text-highlighting-styles">
 <script src="../site_libs/bootstrap/bootstrap.min.js"></script>
 <link href="../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
-<link href="../site_libs/bootstrap/bootstrap-af1142a47761cd6f12b407da64115aad.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="light">
+<link href="../site_libs/bootstrap/bootstrap-8e5102717a42ae7fce7d374da8a531db.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="light">
 <script id="quarto-search-options" type="application/json">{
   "location": "navbar",
   "copy-button": false,
@@ -590,18 +593,18 @@ Note
 H2O is not running yet, starting it now...
 
 Note:  In case of errors look at the following log files:
-    C:\Users\RIDDHI~1\AppData\Local\Temp\Rtmp4KM7s3\file60306e714396/h2o_Riddhiman_Roy_started_from_r.out
-    C:\Users\RIDDHI~1\AppData\Local\Temp\Rtmp4KM7s3\file60307b6d48c4/h2o_Riddhiman_Roy_started_from_r.err
+    C:\Users\RIDDHI~1\AppData\Local\Temp\RtmpkhJoeN\file81b83b732a89/h2o_Riddhiman_Roy_started_from_r.out
+    C:\Users\RIDDHI~1\AppData\Local\Temp\RtmpkhJoeN\file81b86e5a39a/h2o_Riddhiman_Roy_started_from_r.err
 
 
 Starting H2O JVM and connecting:  Connection successful!
 
 R is connected to the H2O cluster: 
-    H2O cluster uptime:         2 seconds 208 milliseconds 
+    H2O cluster uptime:         2 seconds 250 milliseconds 
     H2O cluster timezone:       Asia/Kolkata 
     H2O data parsing timezone:  UTC 
     H2O cluster version:        3.44.0.3 
-    H2O cluster version age:    2 years, 6 months and 29 days 
+    H2O cluster version age:    2 years, 11 months and 8 days 
     H2O cluster name:           H2O_started_from_R_Riddhiman_Roy_axb153 
     H2O cluster total nodes:    1 
     H2O cluster total memory:   1.98 GB 
@@ -612,7 +615,7 @@ R is connected to the H2O cluster:
     H2O Connection port:        54321 
     H2O Connection proxy:       NA 
     H2O Internal Security:      FALSE 
-    R Version:                  R version 4.6.0 (2026-04-24 ucrt) </code></pre>
+    R Version:                  R version 4.6.1 (2026-06-24 ucrt) </code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb18"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb18-1"><a href="#cb18-1" aria-hidden="true" tabindex="-1"></a><span class="fu">h2o.no_progress</span>()  <span class="co"># Suppress progress bars</span></span>
 <span id="cb18-2"><a href="#cb18-2" aria-hidden="true" tabindex="-1"></a></span>
@@ -630,31 +633,31 @@ R is connected to the H2O cluster:
 <span id="cb18-14"><a href="#cb18-14" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>
-23:00:48.932: AutoML: XGBoost is not available; skipping it.
-23:00:50.116: _min_rows param, The dataset size is too small to split for min_rows=100.0: must have at least 200.0 (weighted) rows, but have only 105.0.</code></pre>
+00:56:07.105: AutoML: XGBoost is not available; skipping it.
+00:56:07.801: _min_rows param, The dataset size is too small to split for min_rows=100.0: must have at least 200.0 (weighted) rows, but have only 105.0.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb20"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb20-1"><a href="#cb20-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Leaderboard — best models ranked by cross-validated performance</span></span>
 <span id="cb20-2"><a href="#cb20-2" aria-hidden="true" tabindex="-1"></a><span class="fu">h2o.get_leaderboard</span>(aml) <span class="sc">|&gt;</span> <span class="fu">as.data.frame</span>() <span class="sc">|&gt;</span> <span class="fu">head</span>(<span class="dv">5</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>                                                 model_id mean_per_class_error
-1    StackedEnsemble_AllModels_1_AutoML_1_20260719_230048           0.03988095
-2    DeepLearning_grid_1_AutoML_1_20260719_230048_model_1           0.03988095
-3 StackedEnsemble_BestOfFamily_1_AutoML_1_20260719_230048           0.03988095
-4                          GLM_1_AutoML_1_20260719_230048           0.05029762
-5                          GBM_2_AutoML_1_20260719_230048           0.05029762
+<pre><code>                                                model_id mean_per_class_error
+1                          GBM_2_AutoML_1_20261129_05607           0.05029762
+2    StackedEnsemble_AllModels_1_AutoML_1_20261129_05607           0.05029762
+3                          GLM_1_AutoML_1_20261129_05607           0.05029762
+4    DeepLearning_grid_1_AutoML_1_20261129_05607_model_1           0.05892857
+5 StackedEnsemble_BestOfFamily_1_AutoML_1_20261129_05607           0.05982143
      logloss      rmse        mse
-1 0.12629191 0.1923814 0.03701059
-2 0.10216016 0.1735837 0.03013131
-3 0.12223946 0.1933165 0.03737129
-4 0.09073184 0.1736624 0.03015862
-5 0.13688347 0.1981121 0.03924839</code></pre>
+1 0.13688347 0.1981121 0.03924839
+2 0.13050060 0.1959607 0.03840059
+3 0.09073184 0.1736624 0.03015862
+4 0.11455411 0.1966816 0.03868367
+5 0.12084299 0.1936163 0.03748729</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb22"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb22-1"><a href="#cb22-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Predict with the best model</span></span>
 <span id="cb22-2"><a href="#cb22-2" aria-hidden="true" tabindex="-1"></a>preds_h2o <span class="ot">&lt;-</span> <span class="fu">h2o.predict</span>(aml<span class="sc">@</span>leader, test_h2o)</span>
 <span id="cb22-3"><a href="#cb22-3" aria-hidden="true" tabindex="-1"></a>acc_h2o <span class="ot">&lt;-</span> <span class="fu">mean</span>(<span class="fu">as.vector</span>(preds_h2o<span class="sc">$</span>predict) <span class="sc">==</span> <span class="fu">as.vector</span>(test_h2o<span class="sc">$</span>Species))</span>
 <span id="cb22-4"><a href="#cb22-4" aria-hidden="true" tabindex="-1"></a><span class="fu">cat</span>(<span class="st">"Accuracy:"</span>, acc_h2o, <span class="st">"</span><span class="sc">\n</span><span class="st">"</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Accuracy: 0.9777778 </code></pre>
+<pre><code>Accuracy: 0.9555556 </code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb24"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb24-1"><a href="#cb24-1" aria-hidden="true" tabindex="-1"></a>results <span class="ot">&lt;-</span> <span class="fu">rbind</span>(results, <span class="fu">data.frame</span>(</span>
 <span id="cb24-2"><a href="#cb24-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">Framework =</span> <span class="st">"h2o"</span>,</span>

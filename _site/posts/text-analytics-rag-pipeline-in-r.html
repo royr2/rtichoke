@@ -2,7 +2,7 @@
 <html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><head>
 
 <meta charset="utf-8">
-<meta name="generator" content="quarto-1.9.37">
+<meta name="generator" content="quarto-1.10.19">
 
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
@@ -13,10 +13,13 @@
 /* Default styles provided by pandoc.
 ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
 */
-code{white-space: pre-wrap;}
 span.smallcaps{font-variant: small-caps;}
-div.columns{display: flex; gap: min(4vw, 1.5em);}
-div.column{flex: auto; overflow-x: auto;}
+div.columns{display: flex; gap: 1.5em;}
+div.column{flex: auto;}
+@media screen {
+div.columns{gap: min(4vw, 1.5em);}
+div.column{overflow-x: auto;}
+}
 div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
 ul.task-list{list-style: none;}
 ul.task-list li input[type="checkbox"] {
@@ -75,10 +78,10 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <script src="../site_libs/quarto-html/tippy.umd.min.js"></script>
 <script src="../site_libs/quarto-html/anchor.min.js"></script>
 <link href="../site_libs/quarto-html/tippy.css" rel="stylesheet">
-<link href="../site_libs/quarto-html/quarto-syntax-highlighting-494df7ee9f4d3fbed323cea6af7dcc0b.css" rel="stylesheet" id="quarto-text-highlighting-styles">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-99131190c761fa326849492283a1b6ed.css" rel="stylesheet" id="quarto-text-highlighting-styles">
 <script src="../site_libs/bootstrap/bootstrap.min.js"></script>
 <link href="../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
-<link href="../site_libs/bootstrap/bootstrap-af1142a47761cd6f12b407da64115aad.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="light">
+<link href="../site_libs/bootstrap/bootstrap-8e5102717a42ae7fce7d374da8a531db.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="light">
 <script id="quarto-search-options" type="application/json">{
   "location": "navbar",
   "copy-button": false,
@@ -645,49 +648,33 @@ doc3    1    0    1</code></pre>
 <span id="cb19-3"><a href="#cb19-3" aria-hidden="true" tabindex="-1"></a><span class="co"># With RAG (retrieval tool registered)</span></span>
 <span id="cb19-4"><a href="#cb19-4" aria-hidden="true" tabindex="-1"></a>answer_rag <span class="ot">&lt;-</span> chat<span class="sc">$</span><span class="fu">chat</span>(query)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Based on the document store, I did not retrieve any information that 
-specifically mentions when a loan moves to Stage 2 under IFRS 9. The retrieved 
-context only contains general information about loan classifications and 
-provisioning for non-performing loans, but it does not provide specific 
-guidance on the criteria for transitioning loans between stages under IFRS 9.
-
-Therefore, since the answer is not in the retrieved context, the correct 
-response would be:
-
-"Not available based on retrievable data.</code></pre>
+<pre><code>Based on the information retrieved from the document store, a loan moves to 
+Stage 2 under IFRS 9 when there is a significant increase in credit risk 
+relative to initial recognition, even if no actual default has occurred.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb21"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb21-1"><a href="#cb21-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Without RAG (fresh chat, no tools, no context)</span></span>
 <span id="cb21-2"><a href="#cb21-2" aria-hidden="true" tabindex="-1"></a>chat_naive   <span class="ot">&lt;-</span> <span class="fu">chat_ollama</span>(<span class="at">model =</span> <span class="st">"llama3.1"</span>)</span>
 <span id="cb21-3"><a href="#cb21-3" aria-hidden="true" tabindex="-1"></a>answer_naive <span class="ot">&lt;-</span> chat_naive<span class="sc">$</span><span class="fu">chat</span>(query)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Under International Financial Reporting Standards (IFRS) 9, loans are accounted
-for using the "General Approach" (also known as the "incurred loss approach"), 
-which has three stages:
+<pre><code>Under IFRS 9, a loan is considered to be in Stage 2 (also known as 
+"Available-for-Sale" or "AFS") if it meets certain criteria, including:
 
-1. **Stage 1**: Expected credit loss in default is expected to be low.
-2. **Stage 2**: There is a higher probability that the loan will default, and 
-the expected loss may be significant.
-3. **Stage 3**: The credit loss is probable.
+1. **30+ Day Past Due (DPD) criterion**: The borrower has missed one or more 
+payments, and the loan is past due for at least 30 days.
+2. **90+ Day DPD criterion**: The borrower has missed one or more payments, and
+the loan is past due for at least 90 days.
 
-To move from Stage 1 to Stage 2, an entity typically assesses whether there are
-indicators of impairment. Some examples of triggers for staging a loan from 
-Stage 1 to Stage 2 under IFRS 9 include:
+If a loan meets either of these two criteria, it is considered to be in Stage 2
+under IFRS 9.
 
-* A significant increase in the borrower's credit risk assessment or its rating
-(e.g., due to a change in their business risk profile, industry outlook, or 
-financial performance).
-* Material changes to a borrower's credit characteristics, such as collateral 
-values, guarantor support, or other security levels.
-* Negative trends in the economy or economic indicators affecting the customer 
-demographics/industrial segment of borrowers (local market conditions for 
-example).
- 
-If these triggers occur, an entity will typically re-assess its expectations 
-around loan repayment and may recognize a larger expected credit loss reserve 
-in Stage 2.
+Note that if a loan is in Stage 2, it means that the lender expects to incur 
+credit losses, but the losses are still not considered to be "probable". The 
+loan is still considered to be "performing" but is subject to a higher level of
+credit risk.
 
-Note: The assessment is subjective, and each instance must be judged 
-independently based on specific circumstances.</code></pre>
+It's worth noting that IFRS 9 also introduces a new "Stage 3" (also known as 
+"Impaired") for loans that are considered to be "impaired" due to objective 
+evidence that the loan is uncollectible.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb23"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb23-1"><a href="#cb23-1" aria-hidden="true" tabindex="-1"></a><span class="fu">tibble</span>(</span>
 <span id="cb23-2"><a href="#cb23-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">approach =</span> <span class="fu">c</span>(<span class="st">"RAG (grounded)"</span>, <span class="st">"No RAG (naive)"</span>),</span>
@@ -697,8 +684,8 @@ independently based on specific circumstances.</code></pre>
 <pre><code># A tibble: 2 × 2
   approach       answer                                                         
   &lt;chr&gt;          &lt;chr&gt;                                                          
-1 RAG (grounded) "Based on the document store, I did not retrieve any informati…
-2 No RAG (naive) "Under International Financial Reporting Standards (IFRS) 9, l…</code></pre>
+1 RAG (grounded) "Based on the information retrieved from the document store, a…
+2 No RAG (naive) "Under IFRS 9, a loan is considered to be in Stage 2 (also kno…</code></pre>
 </div>
 </div>
 <p>The RAG answer cites the specific IFRS 9 trigger from the corpus. The naive answer while broadly correct lacks grounding, and for certain edge cases could hallucinate and quote triggers that might not exist. Grounding the LLM with retrieved context helps keep it aligned with the source material.</p>
@@ -732,39 +719,31 @@ independently based on specific circumstances.</code></pre>
 <span id="cb25-21"><a href="#cb25-21" aria-hidden="true" tabindex="-1"></a>  <span class="at">answer   =</span> purrr<span class="sc">::</span><span class="fu">map_chr</span>(questions, ask_rag)</span>
 <span id="cb25-22"><a href="#cb25-22" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>{"name": "search_store_001", "parameters": {"text": ["IFRS 9 Stage 2 
-migration", ]}}</code></pre>
+<pre><code>A financial asset is in IFRS 9 Stage 2 if there has been a significant increase
+in credit risk relative to initial recognition, even if no actual default has 
+occurred.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>A loan is typically classified as non-performing when there has been a 
-significant increase in credit risk relative to initial recognition, such as a 
-payment more than 90 days past due. More specifically:
-
-* When a counterparty fails to meet its contractual payment obligations.
-* When objective evidence of impairment exists, including default events or 
-bankruptcy proceedings.
-
-Note that specific criteria may vary depending on the financial institution's 
-credit policy and applicable accounting standards (e.g., IFRS 9).</code></pre>
+<pre><code>A loan is classified as non-performing when a payment is more than 90 days past
+due.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
 <pre><code>The Capital Conservation Buffer requires banks to hold a minimum Common Equity 
 Tier 1 ratio of 2.5% above the regulatory minimum.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>The credit scorecard is recalibrated quarterly. This ensures that it reflects 
-shifts in the applicant population and macroeconomic conditions, helping to 
-maintain its accuracy and effectiveness in assessing creditworthiness.</code></pre>
+<pre><code>The credit scorecard is recalibrated quarterly to reflect shifts in the 
+applicant population and macroeconomic conditions.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb30"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb30-1"><a href="#cb30-1" aria-hidden="true" tabindex="-1"></a>qa_results</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code># A tibble: 4 × 2
   question                                             answer                   
   &lt;chr&gt;                                                &lt;chr&gt;                    
-1 What triggers an IFRS 9 Stage 2 migration?           "{\"name\": \"search_sto…
-2 When is a loan classified as non-performing?         "A loan is typically cla…
-3 What is the Capital Conservation Buffer requirement? "The Capital Conservatio…
-4 How often is the credit scorecard recalibrated?      "The credit scorecard is…</code></pre>
+1 What triggers an IFRS 9 Stage 2 migration?           A financial asset is in …
+2 When is a loan classified as non-performing?         A loan is classified as …
+3 What is the Capital Conservation Buffer requirement? The Capital Conservation…
+4 How often is the credit scorecard recalibrated?      The credit scorecard is …</code></pre>
 </div>
 </div>
 <p>This process can be repeated as documentation is updated, ensuring the tool remains current. The local Ollama setup means this can be done without any API keys or costs, making it ideal for internal use cases.</p>

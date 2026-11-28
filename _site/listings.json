@@ -2,7 +2,6 @@
   {
     "listing": "/posts.html",
     "items": [
-      "/posts/llm-written-optimisation-models.knit.html",
       "/posts/llm-written-optimisation-models.html",
       "/posts/tabular-foundation-models-tabicl.html",
       "/posts/ml-frameworks-in-r.html",

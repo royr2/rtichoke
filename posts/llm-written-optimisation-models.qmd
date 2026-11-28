@@ -1,6 +1,6 @@
 ---
 title: "LLM-driven optimisation modelling in R"
-date: "2026-11-27"
+date: "2026-11-28"
 categories: [R, Optimization, LLMs, ellmer, ompr, Credit Risk Analytics]
 image: "../images/llm-optimisation.png"
 execute:

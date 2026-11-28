@@ -6,7 +6,7 @@
 
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
-<meta name="dcterms.date" content="2026-11-27">
+<meta name="dcterms.date" content="2026-11-28">
 
 <title>LLM-driven optimisation modelling in R – R’tichoke</title>
 <style>
@@ -261,7 +261,7 @@ gtag('config', 'G-EMPXPEL31W', { 'anonymize_ip': true});
     <div>
     <div class="quarto-title-meta-heading">Published</div>
     <div class="quarto-title-meta-contents">
-      <p class="date">November 27, 2026</p>
+      <p class="date">November 28, 2026</p>
     </div>
   </div>
   
@@ -407,7 +407,7 @@ Note
   set_objective(sum_over(seg$profit_per_dollar[i] * x[i], i = 1:nrow(seg)), sense = "max") |&gt;
   add_constraint(sum_over(x[i], i = 1:nrow(seg)) &lt;= params$budget) |&gt;
   add_constraint(sum_over(seg$loss_per_dollar[i] * x[i], i = 1:nrow(seg)) &lt;= 0.06 * sum_over(x[i], i = 1:nrow(seg))) |&gt;
-  add_constraint(x[i] &lt;= 0.3 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg)) |&gt;
+  add_constraint(x[i] &lt;= 0.30 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg)) |&gt;
   add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg))</code></pre>
 </div>
 </div>
@@ -544,8 +544,8 @@ Note
   set_objective(sum_over(seg$profit_per_dollar[i] * x[i], i = 1:nrow(seg)), sense = "max") |&gt;
   add_constraint(sum_over(x[i], i = 1:nrow(seg)) &lt;= params$budget) |&gt;
   add_constraint(sum_over(seg$loss_per_dollar[i] * x[i], i = 1:nrow(seg)) &lt;= 0.06 * sum_over(x[i], i = 1:nrow(seg))) |&gt;
-  add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg)) |&gt;
-  add_constraint(x[i] &lt;= 0.3 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg))</code></pre>
+  add_constraint(x[i] &lt;= 0.30 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg)) |&gt;
+  add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg))</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb16"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb16-1"><a href="#cb16-1" aria-hidden="true" tabindex="-1"></a><span class="fu">get_solution</span>(out<span class="sc">$</span>result, x[i])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
@@ -588,7 +588,7 @@ Note
 <span id="cb18-21"><a href="#cb18-21" aria-hidden="true" tabindex="-1"></a><span class="fu">cat</span>(check_code)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>total_lent &lt;- sum(x)
-expected_loss &lt;- sum(x * seg$loss_per_dollar)
+total_expected_loss &lt;- sum(x * seg$loss_per_dollar)
 grade_lending &lt;- tapply(x, seg$grade, sum)
 grade_demand &lt;- tapply(seg$demand, seg$grade, sum)
 
@@ -602,9 +602,9 @@ checks &lt;- data.frame(
   ),
   passed = c(
     total_lent &lt;= params$budget + 1e-6,
-    expected_loss &lt;= 0.06 * total_lent + 1e-6,
-    all(grade_lending &lt;= 0.30 * total_lent + 1e-6),
-    all(grade_lending &lt;= grade_demand + 1e-6),
+    total_expected_loss &lt;= 0.06 * total_lent + 1e-6,
+    max(grade_lending) &lt;= 0.30 * total_lent + 1e-6,
+    all(grade_lending &lt;= seg$demand[match(names(grade_lending), names(grade_demand))] + 1e-6),
     all(x &gt;= -1e-6)
   )
 )</code></pre>
