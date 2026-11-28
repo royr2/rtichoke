@@ -226,5 +226,17 @@
   },
   "posts/tabular-foundation-models-tabicl.qmd": {
     "tabular-foundation-models-tabicl.html": "da195214"
+  },
+  "posts/estimating-treatment-effects-credit-data.qmd": {
+    "estimating-treatment-effects-credit-data.html": "2837da1e"
+  },
+  "estimating-treatment-effects-credit-data.qmd": {
+    "estimating-treatment-effects-credit-data.html": "47be6ffd"
+  },
+  "posts/llm-written-optimisation-models.qmd": {
+    "llm-written-optimisation-models.html": "33004a15"
+  },
+  "posts/llm-written-optimisation-models.knit.md": {
+    "llm-written-optimisation-models.knit.html": "71ffee39"
   }
 }

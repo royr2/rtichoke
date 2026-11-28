@@ -392,7 +392,7 @@ doc3    1    0    1</code></pre>
 <pre><code># A tibble: 2 × 3
   pair                                         tfidf_cosine dense_cosine
   &lt;chr&gt;                                               &lt;dbl&gt;        &lt;dbl&gt;
-1 doc1 vs doc2 (different words, same meaning)            0        0.733
+1 doc1 vs doc2 (different words, same meaning)            0        0.756
 2 doc1 vs doc3 (identical)                                1        1    </code></pre>
 </div>
 </div>
@@ -645,37 +645,49 @@ doc3    1    0    1</code></pre>
 <span id="cb19-3"><a href="#cb19-3" aria-hidden="true" tabindex="-1"></a><span class="co"># With RAG (retrieval tool registered)</span></span>
 <span id="cb19-4"><a href="#cb19-4" aria-hidden="true" tabindex="-1"></a>answer_rag <span class="ot">&lt;-</span> chat<span class="sc">$</span><span class="fu">chat</span>(query)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Unfortunately, based on the document store, I was unable to find any 
-information specifically detailing what triggers a loan to move to Stage 2 
-under IFRS9.</code></pre>
+<pre><code>Based on the document store, I did not retrieve any information that 
+specifically mentions when a loan moves to Stage 2 under IFRS 9. The retrieved 
+context only contains general information about loan classifications and 
+provisioning for non-performing loans, but it does not provide specific 
+guidance on the criteria for transitioning loans between stages under IFRS 9.
+
+Therefore, since the answer is not in the retrieved context, the correct 
+response would be:
+
+"Not available based on retrievable data.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb21"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb21-1"><a href="#cb21-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Without RAG (fresh chat, no tools, no context)</span></span>
 <span id="cb21-2"><a href="#cb21-2" aria-hidden="true" tabindex="-1"></a>chat_naive   <span class="ot">&lt;-</span> <span class="fu">chat_ollama</span>(<span class="at">model =</span> <span class="st">"llama3.1"</span>)</span>
 <span id="cb21-3"><a href="#cb21-3" aria-hidden="true" tabindex="-1"></a>answer_naive <span class="ot">&lt;-</span> chat_naive<span class="sc">$</span><span class="fu">chat</span>(query)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Under IFRS 9, a loan moves from Stage 1 (measured at amortised cost) to Stage 2
-when the credit risk on the loan increases due to the borrower's default or 
-impaired credit status.
+<pre><code>Under International Financial Reporting Standards (IFRS) 9, loans are accounted
+for using the "General Approach" (also known as the "incurred loss approach"), 
+which has three stages:
 
- Specifically, the criteria for moving a loan to Stage 2 are as follows:
+1. **Stage 1**: Expected credit loss in default is expected to be low.
+2. **Stage 2**: There is a higher probability that the loan will default, and 
+the expected loss may be significant.
+3. **Stage 3**: The credit loss is probable.
 
-1. **Default occurs**: The entity assumes that the debtor is unlikely to pay in
-full unless the parties to the contract agree to a concession (i.e., 
-restructuring). However, if the underlying contractual cash flows are not 
-directly affected by the default and there's no significant increase in credit 
-risk due to other reasons (e.g., debtors' financial difficulties), then it does
-not imply that the loan should move to Stage 2.
-   
-2. **30+ days past-due payments**: The loan moves to stage 2 when the borrower 
-is 90 or more days past due on amounts exceeding their expected credit loss 
-amount from previous periods and no repayments have been made since they went 
-overboard.
+To move from Stage 1 to Stage 2, an entity typically assesses whether there are
+indicators of impairment. Some examples of triggers for staging a loan from 
+Stage 1 to Stage 2 under IFRS 9 include:
 
+* A significant increase in the borrower's credit risk assessment or its rating
+(e.g., due to a change in their business risk profile, industry outlook, or 
+financial performance).
+* Material changes to a borrower's credit characteristics, such as collateral 
+values, guarantor support, or other security levels.
+* Negative trends in the economy or economic indicators affecting the customer 
+demographics/industrial segment of borrowers (local market conditions for 
+example).
+ 
+If these triggers occur, an entity will typically re-assess its expectations 
+around loan repayment and may recognize a larger expected credit loss reserve 
+in Stage 2.
 
-
-   If the initial loss event results in a significant increase of the credit 
-risk, the entity has grounds to recognize an allowance for expected credit 
-losses.</code></pre>
+Note: The assessment is subjective, and each instance must be judged 
+independently based on specific circumstances.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb23"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb23-1"><a href="#cb23-1" aria-hidden="true" tabindex="-1"></a><span class="fu">tibble</span>(</span>
 <span id="cb23-2"><a href="#cb23-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">approach =</span> <span class="fu">c</span>(<span class="st">"RAG (grounded)"</span>, <span class="st">"No RAG (naive)"</span>),</span>
@@ -685,8 +697,8 @@ losses.</code></pre>
 <pre><code># A tibble: 2 × 2
   approach       answer                                                         
   &lt;chr&gt;          &lt;chr&gt;                                                          
-1 RAG (grounded) "Unfortunately, based on the document store, I was unable to f…
-2 No RAG (naive) "Under IFRS 9, a loan moves from Stage 1 (measured at amortise…</code></pre>
+1 RAG (grounded) "Based on the document store, I did not retrieve any informati…
+2 No RAG (naive) "Under International Financial Reporting Standards (IFRS) 9, l…</code></pre>
 </div>
 </div>
 <p>The RAG answer cites the specific IFRS 9 trigger from the corpus. The naive answer while broadly correct lacks grounding, and for certain edge cases could hallucinate and quote triggers that might not exist. Grounding the LLM with retrieved context helps keep it aligned with the source material.</p>
@@ -720,36 +732,39 @@ losses.</code></pre>
 <span id="cb25-21"><a href="#cb25-21" aria-hidden="true" tabindex="-1"></a>  <span class="at">answer   =</span> purrr<span class="sc">::</span><span class="fu">map_chr</span>(questions, ask_rag)</span>
 <span id="cb25-22"><a href="#cb25-22" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>A significant increase in credit risk relative to initial recognition triggers 
-an IFRS 9 Stage 2 migration. This can be due to changes in macroeconomic 
-conditions, shifts in the applicant population, or actual payment defaults.</code></pre>
+<pre><code>{"name": "search_store_001", "parameters": {"text": ["IFRS 9 Stage 2 
+migration", ]}}</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Based on the tool call output, a loan is typically considered non-performing 
-when payments have stopped or been significantly delayed. Further, specific 
-criteria such as a payment more than 90 days past due can also trigger a 
-non-performing loan classification requiring full provisioning.</code></pre>
+<pre><code>A loan is typically classified as non-performing when there has been a 
+significant increase in credit risk relative to initial recognition, such as a 
+payment more than 90 days past due. More specifically:
+
+* When a counterparty fails to meet its contractual payment obligations.
+* When objective evidence of impairment exists, including default events or 
+bankruptcy proceedings.
+
+Note that specific criteria may vary depending on the financial institution's 
+credit policy and applicable accounting standards (e.g., IFRS 9).</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>The Capital Conservation Buffer requirement is a regulatory minimum that banks 
-must hold, requiring them to maintain a Common Equity Tier 1 ratio of at least 
-4.5% (or 7% for G-SIABS and intermediary institutions). This buffer was 
-introduced as part of the Basel III reforms and is intended to help banks build
-stronger capital positions during times of economic stress, allowing them to 
-absorb potential losses without diluting shareholders' equity.</code></pre>
+<pre><code>The Capital Conservation Buffer requires banks to hold a minimum Common Equity 
+Tier 1 ratio of 2.5% above the regulatory minimum.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>The credit scorecard is recalibrated quarterly.</code></pre>
+<pre><code>The credit scorecard is recalibrated quarterly. This ensures that it reflects 
+shifts in the applicant population and macroeconomic conditions, helping to 
+maintain its accuracy and effectiveness in assessing creditworthiness.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb30"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb30-1"><a href="#cb30-1" aria-hidden="true" tabindex="-1"></a>qa_results</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code># A tibble: 4 × 2
   question                                             answer                   
   &lt;chr&gt;                                                &lt;chr&gt;                    
-1 What triggers an IFRS 9 Stage 2 migration?           A significant increase i…
-2 When is a loan classified as non-performing?         Based on the tool call o…
-3 What is the Capital Conservation Buffer requirement? The Capital Conservation…
-4 How often is the credit scorecard recalibrated?      The credit scorecard is …</code></pre>
+1 What triggers an IFRS 9 Stage 2 migration?           "{\"name\": \"search_sto…
+2 When is a loan classified as non-performing?         "A loan is typically cla…
+3 What is the Capital Conservation Buffer requirement? "The Capital Conservatio…
+4 How often is the credit scorecard recalibrated?      "The credit scorecard is…</code></pre>
 </div>
 </div>
 <p>This process can be repeated as documentation is updated, ensuring the tool remains current. The local Ollama setup means this can be done without any API keys or costs, making it ideal for internal use cases.</p>

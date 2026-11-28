@@ -9,8 +9,2176 @@
 <link>https://rtichoke.netlify.app/posts.html</link>
 <atom:link href="https://rtichoke.netlify.app/posts.xml" rel="self" type="application/rss+xml"/>
 <description></description>
-<generator>quarto-1.9.37</generator>
-<lastBuildDate>Sat, 18 Jul 2026 18:30:00 GMT</lastBuildDate>
+<generator>quarto-1.10.19</generator>
+<lastBuildDate>Thu, 26 Nov 2026 18:30:00 GMT</lastBuildDate>
+<item>
+  <title>LLM-driven optimisation modelling in R</title>
+  <link>https://rtichoke.netlify.app/posts/llm-written-optimisation-models.knit.html</link>
+  <description><![CDATA[ 
+
+
+
+
+<p>When defining an optimisation problem, LLMs can be used as a <strong>translation layer</strong>. The solver is the calculator that does the actual work and makes no mistakes. The translator, however, could mistranslate occasionally. Still, as long as the problem is specified well and translated correctly, the results are deterministic and reproducible.</p>
+<p>This post focuses on building the whole chain in R:</p>
+<ol type="1">
+<li>Describe a credit risk problem statement in plain English</li>
+<li>Let an LLM (via <code>ellmer</code>) translate the problem into <a href="https://dirkschumacher.github.io/ompr/"><code>ompr</code></a></li>
+<li>Solve it with <a href="https://github.com/dirkschumacher/ompr.roi"><code>ompr.roi</code></a> + GLPK</li>
+<li>Wrap it all in a reusable <code>nl_to_opt()</code> helper that re-prompts the LLM when the solver complains</li>
+<li>Check the answer with LLM-generated controls</li>
+</ol>
+<div class="callout callout-style-default callout-note callout-titled">
+<div class="callout-header d-flex align-content-center">
+<div class="callout-icon-container">
+<i class="callout-icon"></i>
+</div>
+<div class="callout-title-container flex-fill">
+Note
+</div>
+</div>
+<div class="callout-body-container callout-body">
+<p>The post uses <a href="https://openrouter.ai/">OpenRouter</a> as the LLM provider. To run the code in this post, create an OpenRouter key and set it as the <code>OPENROUTER_API_KEY</code> environment variable (for example in your <code>.Renviron</code>).</p>
+</div>
+</div>
+<section id="required-packages" class="level2">
+<h2 class="anchored" data-anchor-id="required-packages">Required Packages</h2>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb1-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># install.packages(c("ellmer", "ompr", "ompr.roi", "ROI", "ROI.plugin.glpk", "dplyr"))</span></span>
+<span id="cb1-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ellmer)</span>
+<span id="cb1-3"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ompr)</span>
+<span id="cb1-4"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ompr.roi)</span>
+<span id="cb1-5"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ROI.plugin.glpk)</span>
+<span id="cb1-6"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(dplyr)</span></code></pre></div></div>
+</div>
+</section>
+<section id="the-business-problem" class="level2">
+<h2 class="anchored" data-anchor-id="the-business-problem">The Business Problem</h2>
+<p>Suppose we want to decide how much credit exposure to allocate to each risk grade. The sample dataset has seven risk grades and the problem can be specified in English as:</p>
+<blockquote class="blockquote">
+<p><em>“We have a budget of $20 million to lend. Allocate exposure across the seven risk grades to maximise expected profit. Expected loss must stay under 6% of total exposure. No grade may hold more than 30% of total exposure. Do not lend more to a grade than its observed demand.”</em></p>
+</blockquote>
+<p>First, let’s turn the loan-level data into a small segment table; the LLM only receives a description of its columns.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb2-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Sample dataset</span></span>
+<span id="cb2-2">credit <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">read.csv</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"https://bit.ly/42ypcnJ"</span>)</span>
+<span id="cb2-3"></span>
+<span id="cb2-4">seg <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> credit <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb2-5">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">group_by</span>(grade) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb2-6">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">summarise</span>(</span>
+<span id="cb2-7">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">n      =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">n</span>(),</span>
+<span id="cb2-8">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">pd     =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mean</span>(bad_flag),          <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># observed default rate</span></span>
+<span id="cb2-9">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">rate   =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mean</span>(int_rate) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">/</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">100</span>,    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># average interest rate as a decimal</span></span>
+<span id="cb2-10">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">demand =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sum</span>(loan_amnt),          <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># total $ requested in the sample</span></span>
+<span id="cb2-11">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.groups =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"drop"</span></span>
+<span id="cb2-12">  ) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb2-13">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mutate</span>(</span>
+<span id="cb2-14">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">lgd =</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0.6</span>,                        <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># assumed loss given default</span></span>
+<span id="cb2-15">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">profit_per_dollar =</span> (<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span> <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">-</span> pd) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span> rate <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">-</span> pd <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span> lgd,</span>
+<span id="cb2-16">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">loss_per_dollar   =</span> pd <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span> lgd</span>
+<span id="cb2-17">  )</span>
+<span id="cb2-18"></span>
+<span id="cb2-19"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">print</span>(seg)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code># A tibble: 7 × 8
+  grade     n     pd   rate   demand   lgd profit_per_dollar loss_per_dollar
+  &lt;chr&gt; &lt;int&gt;  &lt;dbl&gt;  &lt;dbl&gt;    &lt;int&gt; &lt;dbl&gt;             &lt;dbl&gt;           &lt;dbl&gt;
+1 A      1882 0.0361 0.0708 27887875   0.6           0.0465           0.0217
+2 B      3057 0.0782 0.107  43993175   0.6           0.0516           0.0469
+3 C      2805 0.133  0.142  42971225   0.6           0.0431           0.0798
+4 D      1435 0.179  0.182  22352850   0.6           0.0416           0.107 
+5 E       590 0.244  0.220  10115800   0.6           0.0196           0.146 
+6 F       182 0.357  0.259   3374775   0.6          -0.0481           0.214 
+7 G        49 0.327  0.280    907975   0.6          -0.00752          0.196 </code></pre>
+</div>
+</div>
+</section>
+<section id="llm-call-to-generate-the-model-specification" class="level2">
+<h2 class="anchored" data-anchor-id="llm-call-to-generate-the-model-specification">LLM call to generate the model specification</h2>
+<p>A good prompt does three things - it describes the data, pins down the output format, and states the rules of the road (variable names, solver, units). Here, instead of using ellmer’s structured output, we’ll ask for a plain text reply.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb4" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb4-1">prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb4-2"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">You are an expert in operations research who writes R code using the `ompr` package.</span></span>
+<span id="cb4-3"></span>
+<span id="cb4-4"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">You will be given a business problem and a data frame called `seg` with these columns:</span></span>
+<span id="cb4-5"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- grade: segment name</span></span>
+<span id="cb4-6"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- pd: probability of default (0 to 1)</span></span>
+<span id="cb4-7"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- rate: interest rate as a decimal (0.12 = 12%)</span></span>
+<span id="cb4-8"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- demand: maximum dollars that can be lent to the segment</span></span>
+<span id="cb4-9"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- profit_per_dollar: expected profit per $1 lent</span></span>
+<span id="cb4-10"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- loss_per_dollar: expected loss per $1 lent</span></span>
+<span id="cb4-11"></span>
+<span id="cb4-12"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Rules:</span></span>
+<span id="cb4-13"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Return only R code, no explanations and no library() calls.</span></span>
+<span id="cb4-14"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Build the model with `model &lt;- MIPModel() |&gt; ...` and assign it to an object called `model`.</span></span>
+<span id="cb4-15"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Do not call solve_model() or print anything. Just build `model`.</span></span>
+<span id="cb4-16"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Use one continuous, non-negative variable x[i] per row of `seg` (dollars lent).</span></span>
+<span id="cb4-17"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Every constraint must be linear.</span></span>
+<span id="cb4-18"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Refer to columns as seg$column_name[i] (bare column names will not be found). Do not hard-code numbers from the data.</span></span>
+<span id="cb4-19"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Write sums with sum_over()</span></span>
+<span id="cb4-20"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Scalar inputs (such as the budget) are in a list called `params`.</span></span>
+<span id="cb4-21"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb4-22"></span>
+<span id="cb4-23"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Function to talk to an existing agent</span></span>
+<span id="cb4-24">ask_llm <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(chat, prompt) {</span>
+<span id="cb4-25">  reply <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.character</span>(chat<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat</span>(prompt, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">echo =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"none"</span>))</span>
+<span id="cb4-26">  </span>
+<span id="cb4-27">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Models often wrap code in ``` fences, so drop those lines</span></span>
+<span id="cb4-28">  lines <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">strsplit</span>(reply, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>)[[<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span>]]</span>
+<span id="cb4-29">  </span>
+<span id="cb4-30">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">paste</span>(lines[<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">startsWith</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">trimws</span>(lines), <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"```"</span>)], <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">collapse =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>)</span>
+<span id="cb4-31">}</span>
+<span id="cb4-32"></span>
+<span id="cb4-33"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Set the system behaviour of the agent for the first time</span></span>
+<span id="cb4-34">chat <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat_openrouter</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> prompt)</span></code></pre></div></div>
+</div>
+<p>Now that the behaviour has been set, we can define the actual problem prompt!</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb5-1">problem <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb5-2"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Allocate the budget across grades to maximise total expected profit.</span></span>
+<span id="cb5-3"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Total exposure must not exceed the budget.</span></span>
+<span id="cb5-4"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Total expected loss must stay under 6% of total exposure.</span></span>
+<span id="cb5-5"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">No grade may hold more than 30% of total exposure.</span></span>
+<span id="cb5-6"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">No grade may receive more than its demand.</span></span>
+<span id="cb5-7"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb5-8"></span>
+<span id="cb5-9"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Send to agent</span></span>
+<span id="cb5-10">code <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ask_llm</span>(chat, problem)</span>
+<span id="cb5-11"></span>
+<span id="cb5-12"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Print the response</span></span>
+<span id="cb5-13"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">cat</span>(code)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>model &lt;- MIPModel() |&gt;
+  add_variable(x[i], i = 1:nrow(seg), type = "continuous", lb = 0) |&gt;
+  
+  # Objective: Maximize total expected profit
+  set_objective(sum_over(seg$profit_per_dollar[i] * x[i], i = 1:nrow(seg)), sense = "max") |&gt;
+  
+  # Constraint: Total exposure must not exceed the budget
+  add_constraint(sum_over(x[i], i = 1:nrow(seg)) &lt;= params$budget) |&gt;
+  
+  # Constraint: Total expected loss must stay under 6% of total exposure
+  add_constraint(sum_over(seg$loss_per_dollar[i] * x[i], i = 1:nrow(seg)) &lt;= 0.06 * sum_over(x[i], i = 1:nrow(seg))) |&gt;
+  
+  # Constraint: No grade may hold more than 30% of total exposure
+  add_constraint(x[i] &lt;= 0.3 * sum_over(x[i], i = 1:nrow(seg)), i = 1:nrow(seg)) |&gt;
+  
+  # Constraint: No grade may receive more than its demand
+  add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg))</code></pre>
+</div>
+</div>
+<p>Let’s understand what’s in the output first:</p>
+<ul>
+<li><strong>Variables</strong>: one dollar amount per grade, never negative.</li>
+<li><strong>Objective</strong>: expected profit per dollar times dollars lent, summed over grades.</li>
+<li><strong>Budget</strong>: total lent is at most the budget.</li>
+<li><strong>Loss cap</strong>: the “under 6% of exposure” rule is a <em>ratio</em>, which looks non-linear. Moving the denominator across makes it linear: <code>sum(loss_i * x_i) &lt;= 0.06 * sum(x_i)</code>. This is a step LLMs can easily fumble.</li>
+<li><strong>Concentration</strong>: each grade is at most 30% of the <em>total exposure actually lent</em>, not 30% of the budget.</li>
+<li><strong>Demand</strong>: a simple upper bound per grade.</li>
+</ul>
+</section>
+<section id="solving-the-model" class="level2">
+<h2 class="anchored" data-anchor-id="solving-the-model">Solving the model</h2>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb7-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Create the exact variables needed for the call to the solver</span></span>
+<span id="cb7-2">params <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">budget =</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">20e6</span>) <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Specify budget</span></span>
+<span id="cb7-3"></span>
+<span id="cb7-4">env <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">new.env</span>() <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Create a new environment where the call will be evaluated</span></span>
+<span id="cb7-5">env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>seg    <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> seg  <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Create a variable called seg with the segment level table from earlier</span></span>
+<span id="cb7-6">env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>params <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> params  <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Create a variable called params</span></span>
+<span id="cb7-7"></span>
+<span id="cb7-8"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Evaluate the LLM output inside the new environment which creates the "model" object</span></span>
+<span id="cb7-9"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">eval</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">parse</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">text =</span> code), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">envir =</span> env)</span>
+<span id="cb7-10"></span>
+<span id="cb7-11"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Solve the model object</span></span>
+<span id="cb7-12">result <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">solve_model</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">with_ROI</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">solver =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"glpk"</span>))</span>
+<span id="cb7-13"></span>
+<span id="cb7-14"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Check if a solution was found</span></span>
+<span id="cb7-15">result<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>status</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "success"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb9-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Print the optimal solution</span></span>
+<span id="cb9-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_solution</span>(result, x[i]) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb9-3">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mutate</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">grade =</span> seg<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>grade[i]) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb9-4">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">select</span>(grade, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">exposure =</span> value)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>  grade exposure
+1     A    6e+06
+2     B    6e+06
+3     C    6e+06
+4     D    2e+06
+5     E    0e+00
+6     F    0e+00
+7     G    0e+00</code></pre>
+</div>
+</div>
+<p>With <code>ompr.roi</code>, a status of <code>"success"</code> means GLPK found an optimal solution; anything else (infeasible, unbounded) comes back as <code>"error"</code>. Note that the LLM-generated code was run in a separate environment containing <code>seg</code> and <code>params</code>. This isn’t a security sandbox.</p>
+</section>
+<section id="a-reusable-helper-nl_to_opt" class="level2">
+<h2 class="anchored" data-anchor-id="a-reusable-helper-nl_to_opt">A Reusable Helper: <code>nl_to_opt()</code></h2>
+<p>Now the fun part. We can wrap everything into one clean function. The idea is: ask, run, and if something breaks, <strong>show the LLM its own error message</strong> and ask again.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb11-1">nl_to_opt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(problem,</span>
+<span id="cb11-2">                      data,</span>
+<span id="cb11-3">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(),</span>
+<span id="cb11-4">                      system_prompt,</span>
+<span id="cb11-5">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">max_tries =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">3</span>,</span>
+<span id="cb11-6">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">solver =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"glpk"</span>,</span>
+<span id="cb11-7">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>) {</span>
+<span id="cb11-8"></span>
+<span id="cb11-9">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Set the system behaviour as usual</span></span>
+<span id="cb11-10">  chat <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat_openrouter</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> system_prompt, </span>
+<span id="cb11-11">                          <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model =</span> model)</span>
+<span id="cb11-12"></span>
+<span id="cb11-13">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Get the problem definition</span></span>
+<span id="cb11-14">  prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> problem</span>
+<span id="cb11-15">  history <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>()</span>
+<span id="cb11-16"></span>
+<span id="cb11-17">  <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">for</span> (attempt <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">in</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">seq_len</span>(max_tries)) {</span>
+<span id="cb11-18">    code <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ask_llm</span>(chat, prompt)</span>
+<span id="cb11-19"></span>
+<span id="cb11-20">    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Run the generated code in a clean environment that sees the data and ompr</span></span>
+<span id="cb11-21">    env <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">new.env</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">parent =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">globalenv</span>())</span>
+<span id="cb11-22">    env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>seg <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> data</span>
+<span id="cb11-23">    env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>params <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> params</span>
+<span id="cb11-24"></span>
+<span id="cb11-25">    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Build and solve the model. Any error is captured as a message.</span></span>
+<span id="cb11-26">    outcome <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">tryCatch</span>({</span>
+<span id="cb11-27">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">eval</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">parse</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">text =</span> code), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">envir =</span> env)</span>
+<span id="cb11-28">      <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model)) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Assign your model to an object called `model`."</span>)</span>
+<span id="cb11-29"></span>
+<span id="cb11-30">      res <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">solve_model</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">with_ROI</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">solver =</span> solver))</span>
+<span id="cb11-31">      <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># ompr.roi reports "success" for an optimal solve, "error" otherwise</span></span>
+<span id="cb11-32">      <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (res<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>status <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"success"</span>) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"The model is infeasible or unbounded."</span>)</span>
+<span id="cb11-33"></span>
+<span id="cb11-34">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ok =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">result =</span> res, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model =</span> env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model)</span>
+<span id="cb11-35">    }, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">error =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(e) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ok =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">msg =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">conditionMessage</span>(e)))</span>
+<span id="cb11-36"></span>
+<span id="cb11-37">    history[[attempt]] <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">code =</span> code, </span>
+<span id="cb11-38">                               <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ok =</span> outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>ok,</span>
+<span id="cb11-39">                               <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">msg =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span>outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>ok) outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>msg)</span>
+<span id="cb11-40"></span>
+<span id="cb11-41">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>ok) {</span>
+<span id="cb11-42">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">return</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb11-43">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model    =</span> outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model,</span>
+<span id="cb11-44">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">result   =</span> outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>result,</span>
+<span id="cb11-45">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">code     =</span> code,</span>
+<span id="cb11-46">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">attempts =</span> attempt,</span>
+<span id="cb11-47">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">history  =</span> history</span>
+<span id="cb11-48">      ))</span>
+<span id="cb11-49">    }</span>
+<span id="cb11-50"></span>
+<span id="cb11-51">    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Feed the error back and try again</span></span>
+<span id="cb11-52">    prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sprintf</span>(</span>
+<span id="cb11-53">      <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Your code failed.</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Error: %s</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Please return corrected code for the same problem."</span>,</span>
+<span id="cb11-54">      outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>msg</span>
+<span id="cb11-55">    )</span>
+<span id="cb11-56">  }</span>
+<span id="cb11-57"></span>
+<span id="cb11-58">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No working model after "</span>, max_tries, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">" attempts. Last error: "</span>,</span>
+<span id="cb11-59">       history[[max_tries]]<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>msg)</span>
+<span id="cb11-60">}</span></code></pre></div></div>
+</div>
+<p>Using it takes one call:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb12" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb12-1">out <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">nl_to_opt</span>(</span>
+<span id="cb12-2">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">problem       =</span> problem,</span>
+<span id="cb12-3">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data          =</span> seg,</span>
+<span id="cb12-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params        =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">budget =</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">20e6</span>),</span>
+<span id="cb12-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> prompt</span>
+<span id="cb12-6">)</span>
+<span id="cb12-7"></span>
+<span id="cb12-8">out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>attempts        <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># how many tries it took</span></span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] 1</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb14" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb14-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">cat</span>(out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>code)       <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># the model the LLM wrote</span></span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>model &lt;- MIPModel() |&gt;
+  add_variable(x[i], i = 1:nrow(seg), type = "continuous", lb = 0) |&gt;
+  set_objective(sum_over(seg$profit_per_dollar[i] * x[i], i = 1:nrow(seg)), "max") |&gt;
+  add_constraint(sum_over(x[i], i = 1:nrow(seg)) &lt;= params$budget) |&gt;
+  add_constraint(sum_over(seg$loss_per_dollar[i] * x[i], i = 1:nrow(seg)) &lt;= 0.06 * sum_over(x[j], j = 1:nrow(seg))) |&gt;
+  add_constraint(x[i] &lt;= 0.30 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg)) |&gt;
+  add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg))</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb16" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb16-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_solution</span>(out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>result, x[i])</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>  variable i value
+1        x 1 6e+06
+2        x 2 6e+06
+3        x 3 6e+06
+4        x 4 2e+06
+5        x 5 0e+00
+6        x 6 0e+00
+7        x 7 0e+00</code></pre>
+</div>
+</div>
+</section>
+<section id="how-to-build-controls" class="level2">
+<h2 class="anchored" data-anchor-id="how-to-build-controls">How to Build Controls</h2>
+<p>Since we are using an LLM to translate our business problem into a model that the solver can solve, it’s important to build the right set of controls to ensure the outcome is accurate.</p>
+<p>Instead of coding each check by hand, we can ask an LLM to translate plain-English controls into R. We use a <strong>fresh chat</strong> that never sees the optimisation code, like a second reviewer who only gets the rulebook and the final numbers.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb18" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb18-1">controls <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(</span>
+<span id="cb18-2">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Total amount lent must not exceed the budget"</span>,</span>
+<span id="cb18-3">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Total expected loss must be at most 6% of the total amount lent"</span>,</span>
+<span id="cb18-4">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No grade may hold more than 30% of the total amount lent"</span>,</span>
+<span id="cb18-5">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No grade may receive more than its demand"</span>,</span>
+<span id="cb18-6">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No grade may receive a negative amount"</span></span>
+<span id="cb18-7">)</span>
+<span id="cb18-8"></span>
+<span id="cb18-9">checker_prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb18-10"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Write base R code that tests a lending allocation against a list of controls.</span></span>
+<span id="cb18-11"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- x is a numeric vector of dollars lent, in the same row order as the data frame seg.</span></span>
+<span id="cb18-12"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- seg has columns grade, demand and loss_per_dollar. The budget is params$budget.</span></span>
+<span id="cb18-13"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Return only code that creates a data frame `checks` with one row per control, in order.</span></span>
+<span id="cb18-14"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Column `rule` is the control text. Column `passed` is logical (TRUE or FALSE).</span></span>
+<span id="cb18-15"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Allow a tolerance of 1e-6 on every limit.</span></span>
+<span id="cb18-16"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb18-17"></span>
+<span id="cb18-18">checker    <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat_openrouter</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> checker_prompt)</span>
+<span id="cb18-19">check_code <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ask_llm</span>(checker, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">paste</span>(controls, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">collapse =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>))</span>
+<span id="cb18-20"></span>
+<span id="cb18-21"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">cat</span>(check_code)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>total_lent &lt;- sum(x)
+total_expected_loss &lt;- sum(x * seg$loss_per_dollar)
+
+# Initialize checks data frame
+checks &lt;- data.frame(
+  rule = c(
+    "Total amount lent must not exceed the budget",
+    "Total expected loss must be at most 6% of the total amount lent",
+    "No grade may hold more than 30% of the total amount lent",
+    "No grade may receive more than its demand",
+    "No grade may receive a negative amount"
+  ), 
+  passed = logical(5),
+  stringsAsFactors = FALSE
+)
+
+# Check each rule
+checks$passed[1] &lt;- total_lent &lt;= params$budget + 1e-6
+checks$passed[2] &lt;- total_expected_loss &lt;= 0.06 * total_lent + 1e-6
+
+total_lent_per_grade &lt;- tapply(x, seg$grade, sum)
+checks$passed[3] &lt;- all(total_lent_per_grade &lt;= 0.3 * total_lent + 1e-6)
+
+lending_vs_demand &lt;- x &lt;= seg$demand + 1e-6
+checks$passed[4] &lt;- all(lending_vs_demand)
+
+checks$passed[5] &lt;- all(x &gt;= -1e-6)</code></pre>
+</div>
+</div>
+<p>A small helper runs the generated checks on any allocation. We test the solver’s answer, and also an allocation we <em>know</em> is bad ($25 million in grade G alone), because the checker can make mistakes too.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb20" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb20-1">run_controls <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(x) {</span>
+<span id="cb20-2">  env <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list2env</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">x =</span> x, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">seg =</span> seg, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> params), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">parent =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">globalenv</span>())</span>
+<span id="cb20-3">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">eval</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">parse</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">text =</span> check_code), env)</span>
+<span id="cb20-4"></span>
+<span id="cb20-5">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Guard against dropped or badly formed checks</span></span>
+<span id="cb20-6">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stopifnot</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">nrow</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">length</span>(controls),</span>
+<span id="cb20-7">            <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.logical</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>passed), <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">anyNA</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>passed))</span>
+<span id="cb20-8">  env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks</span>
+<span id="cb20-9">}</span>
+<span id="cb20-10"></span>
+<span id="cb20-11"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># The solver's answer: every control should pass</span></span>
+<span id="cb20-12"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">run_controls</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_solution</span>(out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>result, x[i])<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>value)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>                                                             rule passed
+1                    Total amount lent must not exceed the budget   TRUE
+2 Total expected loss must be at most 6% of the total amount lent   TRUE
+3        No grade may hold more than 30% of the total amount lent   TRUE
+4                       No grade may receive more than its demand   TRUE
+5                          No grade may receive a negative amount   TRUE</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb22" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb22-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># The bad allocation: the first four controls should fail</span></span>
+<span id="cb22-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">run_controls</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ifelse</span>(seg<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>grade <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"G"</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">25e6</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0</span>))</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>                                                             rule passed
+1                    Total amount lent must not exceed the budget  FALSE
+2 Total expected loss must be at most 6% of the total amount lent  FALSE
+3        No grade may hold more than 30% of the total amount lent  FALSE
+4                       No grade may receive more than its demand  FALSE
+5                          No grade may receive a negative amount   TRUE</code></pre>
+</div>
+</div>
+<p>However, passing these controls shows that the answer <strong>follows the rules specified</strong>, not that it is the <strong>best</strong> answer. A model with an extra constraint, or one that lends nothing, could still pass. Hence, some manual review and scenario testing is required.</p>
+</section>
+<section id="further-reading" class="level2">
+<h2 class="anchored" data-anchor-id="further-reading">Further Reading</h2>
+<ul>
+<li><a href="https://ellmer.tidyverse.org/"><code>ellmer</code> documentation</a></li>
+<li><a href="https://dirkschumacher.github.io/ompr/"><code>ompr</code> documentation</a> and <a href="https://dirkschumacher.github.io/ompr/reference/index.html">function reference</a></li>
+<li><a href="https://github.com/dirkschumacher/ompr.roi"><code>ompr.roi</code> on GitHub</a>, the bridge from <code>ompr</code> to ROI solvers such as GLPK</li>
+<li><a href="../posts/building-particle-swarm-optimizer.html">Particle swarm optimisation from scratch</a> for a derivative-free alternative to LP</li>
+<li><a href="../posts/portfolio_optimisation_pso.html">Portfolio optimisation with PSO</a></li>
+</ul>
+
+
+</section>
+
+ ]]></description>
+  <category>R</category>
+  <category>Optimization</category>
+  <category>LLMs</category>
+  <category>ellmer</category>
+  <category>ompr</category>
+  <category>Credit Risk Analytics</category>
+  <guid>https://rtichoke.netlify.app/posts/llm-written-optimisation-models.knit.html</guid>
+  <pubDate>Thu, 26 Nov 2026 18:30:00 GMT</pubDate>
+  <media:content url="https://rtichoke.netlify.app/images/llm-optimisation.png" medium="image" type="image/png" height="60" width="144"/>
+</item>
+<item>
+  <title>LLM-driven optimisation modelling in R</title>
+  <link>https://rtichoke.netlify.app/posts/llm-written-optimisation-models.html</link>
+  <description><![CDATA[ 
+
+
+
+
+<p>When defining an optimisation problem, LLMs can be used as a <strong>translation layer</strong>. The solver is the calculator that does the actual work and makes no mistakes. The translator, however, could mistranslate occasionally. Still, as long as the problem is specified well and translated correctly, the results are deterministic and reproducible.</p>
+<p>This post focuses on building the whole chain in R:</p>
+<ol type="1">
+<li>Describe a credit risk problem statement in plain English</li>
+<li>Let an LLM (via <code>ellmer</code>) translate the problem into <a href="https://dirkschumacher.github.io/ompr/"><code>ompr</code></a></li>
+<li>Solve it with <a href="https://github.com/dirkschumacher/ompr.roi"><code>ompr.roi</code></a> + GLPK</li>
+<li>Wrap it all in a reusable <code>nl_to_opt()</code> helper that re-prompts the LLM when the solver complains</li>
+<li>Check the answer with LLM-generated controls</li>
+</ol>
+<div class="callout callout-style-default callout-note callout-titled">
+<div class="callout-header d-flex align-content-center">
+<div class="callout-icon-container">
+<i class="callout-icon"></i>
+</div>
+<div class="callout-title-container flex-fill">
+Note
+</div>
+</div>
+<div class="callout-body-container callout-body">
+<p>The post uses <a href="https://openrouter.ai/">OpenRouter</a> as the LLM provider. To run the code in this post, create an OpenRouter key and set it as the <code>OPENROUTER_API_KEY</code> environment variable (for example in your <code>.Renviron</code>).</p>
+</div>
+</div>
+<section id="required-packages" class="level2">
+<h2 class="anchored" data-anchor-id="required-packages">Required Packages</h2>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb1-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># install.packages(c("ellmer", "ompr", "ompr.roi", "ROI", "ROI.plugin.glpk", "dplyr"))</span></span>
+<span id="cb1-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ellmer)</span>
+<span id="cb1-3"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ompr)</span>
+<span id="cb1-4"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ompr.roi)</span>
+<span id="cb1-5"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(ROI.plugin.glpk)</span>
+<span id="cb1-6"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">library</span>(dplyr)</span></code></pre></div></div>
+</div>
+</section>
+<section id="the-business-problem" class="level2">
+<h2 class="anchored" data-anchor-id="the-business-problem">The Business Problem</h2>
+<p>Suppose we want to decide how much credit exposure to allocate to each risk grade. The sample dataset has seven risk grades and the problem can be specified in English as:</p>
+<blockquote class="blockquote">
+<p><em>“We have a budget of $20 million to lend. Allocate exposure across the seven risk grades to maximise expected profit. Expected loss must stay under 6% of total exposure. No grade may hold more than 30% of total exposure. Do not lend more to a grade than its observed demand.”</em></p>
+</blockquote>
+<p>First, let’s turn the loan-level data into a small segment table; the LLM only receives a description of its columns.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb2" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb2-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Sample dataset</span></span>
+<span id="cb2-2">credit <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">read.csv</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"https://bit.ly/42ypcnJ"</span>)</span>
+<span id="cb2-3"></span>
+<span id="cb2-4">seg <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> credit <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb2-5">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">group_by</span>(grade) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb2-6">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">summarise</span>(</span>
+<span id="cb2-7">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">n      =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">n</span>(),</span>
+<span id="cb2-8">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">pd     =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mean</span>(bad_flag),          <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># observed default rate</span></span>
+<span id="cb2-9">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">rate   =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mean</span>(int_rate) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">/</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">100</span>,    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># average interest rate as a decimal</span></span>
+<span id="cb2-10">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">demand =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sum</span>(loan_amnt),          <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># total $ requested in the sample</span></span>
+<span id="cb2-11">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">.groups =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"drop"</span></span>
+<span id="cb2-12">  ) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb2-13">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mutate</span>(</span>
+<span id="cb2-14">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">lgd =</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0.6</span>,                        <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># assumed loss given default</span></span>
+<span id="cb2-15">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">profit_per_dollar =</span> (<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span> <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">-</span> pd) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span> rate <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">-</span> pd <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span> lgd,</span>
+<span id="cb2-16">    <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">loss_per_dollar   =</span> pd <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">*</span> lgd</span>
+<span id="cb2-17">  )</span>
+<span id="cb2-18"></span>
+<span id="cb2-19"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">print</span>(seg)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code># A tibble: 7 × 8
+  grade     n     pd   rate   demand   lgd profit_per_dollar loss_per_dollar
+  &lt;chr&gt; &lt;int&gt;  &lt;dbl&gt;  &lt;dbl&gt;    &lt;int&gt; &lt;dbl&gt;             &lt;dbl&gt;           &lt;dbl&gt;
+1 A      1882 0.0361 0.0708 27887875   0.6           0.0465           0.0217
+2 B      3057 0.0782 0.107  43993175   0.6           0.0516           0.0469
+3 C      2805 0.133  0.142  42971225   0.6           0.0431           0.0798
+4 D      1435 0.179  0.182  22352850   0.6           0.0416           0.107 
+5 E       590 0.244  0.220  10115800   0.6           0.0196           0.146 
+6 F       182 0.357  0.259   3374775   0.6          -0.0481           0.214 
+7 G        49 0.327  0.280    907975   0.6          -0.00752          0.196 </code></pre>
+</div>
+</div>
+</section>
+<section id="llm-call-to-generate-the-model-specification" class="level2">
+<h2 class="anchored" data-anchor-id="llm-call-to-generate-the-model-specification">LLM call to generate the model specification</h2>
+<p>A good prompt does three things - it describes the data, pins down the output format, and states the rules of the road (variable names, solver, units). Here, instead of using ellmer’s structured output, we’ll ask for a plain text reply.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb4" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb4-1">prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb4-2"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">You are an expert in operations research who writes R code using the `ompr` package.</span></span>
+<span id="cb4-3"></span>
+<span id="cb4-4"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">You will be given a business problem and a data frame called `seg` with these columns:</span></span>
+<span id="cb4-5"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- grade: segment name</span></span>
+<span id="cb4-6"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- pd: probability of default (0 to 1)</span></span>
+<span id="cb4-7"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- rate: interest rate as a decimal (0.12 = 12%)</span></span>
+<span id="cb4-8"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- demand: maximum dollars that can be lent to the segment</span></span>
+<span id="cb4-9"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- profit_per_dollar: expected profit per $1 lent</span></span>
+<span id="cb4-10"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- loss_per_dollar: expected loss per $1 lent</span></span>
+<span id="cb4-11"></span>
+<span id="cb4-12"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Rules:</span></span>
+<span id="cb4-13"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Return only R code, no explanations and no library() calls.</span></span>
+<span id="cb4-14"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Build the model with `model &lt;- MIPModel() |&gt; ...` and assign it to an object called `model`.</span></span>
+<span id="cb4-15"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Do not call solve_model() or print anything. Just build `model`.</span></span>
+<span id="cb4-16"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Use one continuous, non-negative variable x[i] per row of `seg` (dollars lent).</span></span>
+<span id="cb4-17"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Every constraint must be linear.</span></span>
+<span id="cb4-18"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Refer to columns as seg$column_name[i] (bare column names will not be found). Do not hard-code numbers from the data.</span></span>
+<span id="cb4-19"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Write sums with sum_over()</span></span>
+<span id="cb4-20"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Scalar inputs (such as the budget) are in a list called `params`.</span></span>
+<span id="cb4-21"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb4-22"></span>
+<span id="cb4-23"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Function to talk to an existing agent</span></span>
+<span id="cb4-24">ask_llm <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(chat, prompt) {</span>
+<span id="cb4-25">  reply <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">as.character</span>(chat<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat</span>(prompt, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">echo =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"none"</span>))</span>
+<span id="cb4-26">  </span>
+<span id="cb4-27">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Models often wrap code in ``` fences, so drop those lines</span></span>
+<span id="cb4-28">  lines <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">strsplit</span>(reply, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>)[[<span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">1</span>]]</span>
+<span id="cb4-29">  </span>
+<span id="cb4-30">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">paste</span>(lines[<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">startsWith</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">trimws</span>(lines), <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"```"</span>)], <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">collapse =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>)</span>
+<span id="cb4-31">}</span>
+<span id="cb4-32"></span>
+<span id="cb4-33"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Set the system behaviour of the agent for the first time</span></span>
+<span id="cb4-34">chat <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat_openrouter</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> prompt)</span></code></pre></div></div>
+</div>
+<p>Now that the behaviour has been set, we can define the actual problem prompt!</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb5-1">problem <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb5-2"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Allocate the budget across grades to maximise total expected profit.</span></span>
+<span id="cb5-3"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Total exposure must not exceed the budget.</span></span>
+<span id="cb5-4"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Total expected loss must stay under 6% of total exposure.</span></span>
+<span id="cb5-5"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">No grade may hold more than 30% of total exposure.</span></span>
+<span id="cb5-6"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">No grade may receive more than its demand.</span></span>
+<span id="cb5-7"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb5-8"></span>
+<span id="cb5-9"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Send to agent</span></span>
+<span id="cb5-10">code <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ask_llm</span>(chat, problem)</span>
+<span id="cb5-11"></span>
+<span id="cb5-12"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Print the response</span></span>
+<span id="cb5-13"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">cat</span>(code)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>model &lt;- MIPModel() |&gt;
+  add_variable(x[i], i = 1:nrow(seg), type = "continuous", lb = 0) |&gt;
+  set_objective(sum_over(seg$profit_per_dollar[i] * x[i], i = 1:nrow(seg)), sense = "max") |&gt;
+  add_constraint(sum_over(x[i], i = 1:nrow(seg)) &lt;= params$budget) |&gt;
+  add_constraint(sum_over(seg$loss_per_dollar[i] * x[i], i = 1:nrow(seg)) &lt;= 0.06 * sum_over(x[i], i = 1:nrow(seg))) |&gt;
+  add_constraint(x[i] &lt;= 0.3 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg)) |&gt;
+  add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg))</code></pre>
+</div>
+</div>
+<p>Let’s understand what’s in the output first:</p>
+<ul>
+<li><strong>Variables</strong>: one dollar amount per grade, never negative.</li>
+<li><strong>Objective</strong>: expected profit per dollar times dollars lent, summed over grades.</li>
+<li><strong>Budget</strong>: total lent is at most the budget.</li>
+<li><strong>Loss cap</strong>: the “under 6% of exposure” rule is a <em>ratio</em>, which looks non-linear. Moving the denominator across makes it linear: <code>sum(loss_i * x_i) &lt;= 0.06 * sum(x_i)</code>. This is a step LLMs can easily fumble.</li>
+<li><strong>Concentration</strong>: each grade is at most 30% of the <em>total exposure actually lent</em>, not 30% of the budget.</li>
+<li><strong>Demand</strong>: a simple upper bound per grade.</li>
+</ul>
+</section>
+<section id="solving-the-model" class="level2">
+<h2 class="anchored" data-anchor-id="solving-the-model">Solving the model</h2>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb7-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Create the exact variables needed for the call to the solver</span></span>
+<span id="cb7-2">params <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">budget =</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">20e6</span>) <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Specify budget</span></span>
+<span id="cb7-3"></span>
+<span id="cb7-4">env <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">new.env</span>() <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Create a new environment where the call will be evaluated</span></span>
+<span id="cb7-5">env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>seg    <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> seg  <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Create a variable called seg with the segment level table from earlier</span></span>
+<span id="cb7-6">env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>params <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> params  <span class="do" style="color: #5E5E5E;
+background-color: null;
+font-style: italic;">## Create a variable called params</span></span>
+<span id="cb7-7"></span>
+<span id="cb7-8"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Evaluate the LLM output inside the new environment which creates the "model" object</span></span>
+<span id="cb7-9"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">eval</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">parse</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">text =</span> code), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">envir =</span> env)</span>
+<span id="cb7-10"></span>
+<span id="cb7-11"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Solve the model object</span></span>
+<span id="cb7-12">result <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">solve_model</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">with_ROI</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">solver =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"glpk"</span>))</span>
+<span id="cb7-13"></span>
+<span id="cb7-14"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Check if a solution was found</span></span>
+<span id="cb7-15">result<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>status</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] "success"</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb9-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Print the optimal solution</span></span>
+<span id="cb9-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_solution</span>(result, x[i]) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb9-3">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">mutate</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">grade =</span> seg<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>grade[i]) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">|&gt;</span></span>
+<span id="cb9-4">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">select</span>(grade, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">exposure =</span> value)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>  grade exposure
+1     A    6e+06
+2     B    6e+06
+3     C    6e+06
+4     D    2e+06
+5     E    0e+00
+6     F    0e+00
+7     G    0e+00</code></pre>
+</div>
+</div>
+<p>With <code>ompr.roi</code>, a status of <code>"success"</code> means GLPK found an optimal solution; anything else (infeasible, unbounded) comes back as <code>"error"</code>. Note that the LLM-generated code was run in a separate environment containing <code>seg</code> and <code>params</code>. This isn’t a security sandbox.</p>
+</section>
+<section id="a-reusable-helper-nl_to_opt" class="level2">
+<h2 class="anchored" data-anchor-id="a-reusable-helper-nl_to_opt">A Reusable Helper: <code>nl_to_opt()</code></h2>
+<p>Now the fun part. We can wrap everything into one clean function. The idea is: ask, run, and if something breaks, <strong>show the LLM its own error message</strong> and ask again.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb11-1">nl_to_opt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(problem,</span>
+<span id="cb11-2">                      data,</span>
+<span id="cb11-3">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(),</span>
+<span id="cb11-4">                      system_prompt,</span>
+<span id="cb11-5">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">max_tries =</span> <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">3</span>,</span>
+<span id="cb11-6">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">solver =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"glpk"</span>,</span>
+<span id="cb11-7">                      <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">NULL</span>) {</span>
+<span id="cb11-8"></span>
+<span id="cb11-9">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Set the system behaviour as usual</span></span>
+<span id="cb11-10">  chat <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat_openrouter</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> system_prompt, </span>
+<span id="cb11-11">                          <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model =</span> model)</span>
+<span id="cb11-12"></span>
+<span id="cb11-13">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Get the problem definition</span></span>
+<span id="cb11-14">  prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> problem</span>
+<span id="cb11-15">  history <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>()</span>
+<span id="cb11-16"></span>
+<span id="cb11-17">  <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">for</span> (attempt <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">in</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">seq_len</span>(max_tries)) {</span>
+<span id="cb11-18">    code <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ask_llm</span>(chat, prompt)</span>
+<span id="cb11-19"></span>
+<span id="cb11-20">    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Run the generated code in a clean environment that sees the data and ompr</span></span>
+<span id="cb11-21">    env <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">new.env</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">parent =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">globalenv</span>())</span>
+<span id="cb11-22">    env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>seg <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> data</span>
+<span id="cb11-23">    env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>params <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> params</span>
+<span id="cb11-24"></span>
+<span id="cb11-25">    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Build and solve the model. Any error is captured as a message.</span></span>
+<span id="cb11-26">    outcome <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">tryCatch</span>({</span>
+<span id="cb11-27">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">eval</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">parse</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">text =</span> code), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">envir =</span> env)</span>
+<span id="cb11-28">      <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.null</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model)) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Assign your model to an object called `model`."</span>)</span>
+<span id="cb11-29"></span>
+<span id="cb11-30">      res <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">solve_model</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">with_ROI</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">solver =</span> solver))</span>
+<span id="cb11-31">      <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># ompr.roi reports "success" for an optimal solve, "error" otherwise</span></span>
+<span id="cb11-32">      <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (res<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>status <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!=</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"success"</span>) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"The model is infeasible or unbounded."</span>)</span>
+<span id="cb11-33"></span>
+<span id="cb11-34">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ok =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">TRUE</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">result =</span> res, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model =</span> env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model)</span>
+<span id="cb11-35">    }, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">error =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(e) <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ok =</span> <span class="cn" style="color: #8f5902;
+background-color: null;
+font-style: inherit;">FALSE</span>, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">msg =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">conditionMessage</span>(e)))</span>
+<span id="cb11-36"></span>
+<span id="cb11-37">    history[[attempt]] <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">code =</span> code, </span>
+<span id="cb11-38">                               <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">ok =</span> outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>ok,</span>
+<span id="cb11-39">                               <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">msg =</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span>outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>ok) outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>msg)</span>
+<span id="cb11-40"></span>
+<span id="cb11-41">    <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">if</span> (outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>ok) {</span>
+<span id="cb11-42">      <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">return</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(</span>
+<span id="cb11-43">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">model    =</span> outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>model,</span>
+<span id="cb11-44">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">result   =</span> outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>result,</span>
+<span id="cb11-45">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">code     =</span> code,</span>
+<span id="cb11-46">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">attempts =</span> attempt,</span>
+<span id="cb11-47">        <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">history  =</span> history</span>
+<span id="cb11-48">      ))</span>
+<span id="cb11-49">    }</span>
+<span id="cb11-50"></span>
+<span id="cb11-51">    <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Feed the error back and try again</span></span>
+<span id="cb11-52">    prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">sprintf</span>(</span>
+<span id="cb11-53">      <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Your code failed.</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Error: %s</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Please return corrected code for the same problem."</span>,</span>
+<span id="cb11-54">      outcome<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>msg</span>
+<span id="cb11-55">    )</span>
+<span id="cb11-56">  }</span>
+<span id="cb11-57"></span>
+<span id="cb11-58">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stop</span>(<span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No working model after "</span>, max_tries, <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">" attempts. Last error: "</span>,</span>
+<span id="cb11-59">       history[[max_tries]]<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>msg)</span>
+<span id="cb11-60">}</span></code></pre></div></div>
+</div>
+<p>Using it takes one call:</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb12" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb12-1">out <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">nl_to_opt</span>(</span>
+<span id="cb12-2">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">problem       =</span> problem,</span>
+<span id="cb12-3">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">data          =</span> seg,</span>
+<span id="cb12-4">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params        =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">budget =</span> <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">20e6</span>),</span>
+<span id="cb12-5">  <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> prompt</span>
+<span id="cb12-6">)</span>
+<span id="cb12-7"></span>
+<span id="cb12-8">out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>attempts        <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># how many tries it took</span></span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>[1] 1</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb14" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb14-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">cat</span>(out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>code)       <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># the model the LLM wrote</span></span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>model &lt;- MIPModel() |&gt;
+  add_variable(x[i], i = 1:nrow(seg), type = "continuous", lb = 0) |&gt;
+  set_objective(sum_over(seg$profit_per_dollar[i] * x[i], i = 1:nrow(seg)), sense = "max") |&gt;
+  add_constraint(sum_over(x[i], i = 1:nrow(seg)) &lt;= params$budget) |&gt;
+  add_constraint(sum_over(seg$loss_per_dollar[i] * x[i], i = 1:nrow(seg)) &lt;= 0.06 * sum_over(x[i], i = 1:nrow(seg))) |&gt;
+  add_constraint(x[i] &lt;= seg$demand[i], i = 1:nrow(seg)) |&gt;
+  add_constraint(x[i] &lt;= 0.3 * sum_over(x[j], j = 1:nrow(seg)), i = 1:nrow(seg))</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb16" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb16-1"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_solution</span>(out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>result, x[i])</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>  variable i value
+1        x 1 6e+06
+2        x 2 6e+06
+3        x 3 6e+06
+4        x 4 2e+06
+5        x 5 0e+00
+6        x 6 0e+00
+7        x 7 0e+00</code></pre>
+</div>
+</div>
+</section>
+<section id="how-to-build-controls" class="level2">
+<h2 class="anchored" data-anchor-id="how-to-build-controls">How to Build Controls</h2>
+<p>Since we are using an LLM to translate our business problem into a model that the solver can solve, it’s important to build the right set of controls to ensure the outcome is accurate.</p>
+<p>Instead of coding each check by hand, we can ask an LLM to translate plain-English controls into R. We use a <strong>fresh chat</strong> that never sees the optimisation code, like a second reviewer who only gets the rulebook and the final numbers.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb18" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb18-1">controls <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">c</span>(</span>
+<span id="cb18-2">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Total amount lent must not exceed the budget"</span>,</span>
+<span id="cb18-3">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"Total expected loss must be at most 6% of the total amount lent"</span>,</span>
+<span id="cb18-4">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No grade may hold more than 30% of the total amount lent"</span>,</span>
+<span id="cb18-5">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No grade may receive more than its demand"</span>,</span>
+<span id="cb18-6">  <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"No grade may receive a negative amount"</span></span>
+<span id="cb18-7">)</span>
+<span id="cb18-8"></span>
+<span id="cb18-9">checker_prompt <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb18-10"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">Write base R code that tests a lending allocation against a list of controls.</span></span>
+<span id="cb18-11"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- x is a numeric vector of dollars lent, in the same row order as the data frame seg.</span></span>
+<span id="cb18-12"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- seg has columns grade, demand and loss_per_dollar. The budget is params$budget.</span></span>
+<span id="cb18-13"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Return only code that creates a data frame `checks` with one row per control, in order.</span></span>
+<span id="cb18-14"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Column `rule` is the control text. Column `passed` is logical (TRUE or FALSE).</span></span>
+<span id="cb18-15"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">- Allow a tolerance of 1e-6 on every limit.</span></span>
+<span id="cb18-16"><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span></span>
+<span id="cb18-17"></span>
+<span id="cb18-18">checker    <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">chat_openrouter</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">system_prompt =</span> checker_prompt)</span>
+<span id="cb18-19">check_code <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ask_llm</span>(checker, <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">paste</span>(controls, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">collapse =</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span><span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">\n</span><span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"</span>))</span>
+<span id="cb18-20"></span>
+<span id="cb18-21"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">cat</span>(check_code)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>total_lent &lt;- sum(x)
+expected_loss &lt;- sum(x * seg$loss_per_dollar)
+grade_lending &lt;- tapply(x, seg$grade, sum)
+grade_demand &lt;- tapply(seg$demand, seg$grade, sum)
+
+checks &lt;- data.frame(
+  rule = c(
+    "Total amount lent must not exceed the budget",
+    "Total expected loss must be at most 6% of the total amount lent",
+    "No grade may hold more than 30% of the total amount lent",
+    "No grade may receive more than its demand",
+    "No grade may receive a negative amount"
+  ),
+  passed = c(
+    total_lent &lt;= params$budget + 1e-6,
+    expected_loss &lt;= 0.06 * total_lent + 1e-6,
+    all(grade_lending &lt;= 0.30 * total_lent + 1e-6),
+    all(grade_lending &lt;= grade_demand + 1e-6),
+    all(x &gt;= -1e-6)
+  )
+)</code></pre>
+</div>
+</div>
+<p>A small helper runs the generated checks on any allocation. We test the solver’s answer, and also an allocation we <em>know</em> is bad ($25 million in grade G alone), because the checker can make mistakes too.</p>
+<div class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb20" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb20-1">run_controls <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="cf" style="color: #003B4F;
+background-color: null;
+font-weight: bold;
+font-style: inherit;">function</span>(x) {</span>
+<span id="cb20-2">  env <span class="ot" style="color: #003B4F;
+background-color: null;
+font-style: inherit;">&lt;-</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list2env</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">list</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">x =</span> x, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">seg =</span> seg, <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">params =</span> params), <span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">parent =</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">globalenv</span>())</span>
+<span id="cb20-3">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">eval</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">parse</span>(<span class="at" style="color: #657422;
+background-color: null;
+font-style: inherit;">text =</span> check_code), env)</span>
+<span id="cb20-4"></span>
+<span id="cb20-5">  <span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># Guard against dropped or badly formed checks</span></span>
+<span id="cb20-6">  <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">stopifnot</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">nrow</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks) <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">length</span>(controls),</span>
+<span id="cb20-7">            <span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">is.logical</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>passed), <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">!</span><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">anyNA</span>(env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>passed))</span>
+<span id="cb20-8">  env<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>checks</span>
+<span id="cb20-9">}</span>
+<span id="cb20-10"></span>
+<span id="cb20-11"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># The solver's answer: every control should pass</span></span>
+<span id="cb20-12"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">run_controls</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">get_solution</span>(out<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>result, x[i])<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>value)</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>                                                             rule passed
+1                    Total amount lent must not exceed the budget   TRUE
+2 Total expected loss must be at most 6% of the total amount lent   TRUE
+3        No grade may hold more than 30% of the total amount lent   TRUE
+4                       No grade may receive more than its demand   TRUE
+5                          No grade may receive a negative amount   TRUE</code></pre>
+</div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb22" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb22-1"><span class="co" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;"># The bad allocation: the first four controls should fail</span></span>
+<span id="cb22-2"><span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">run_controls</span>(<span class="fu" style="color: #4758AB;
+background-color: null;
+font-style: inherit;">ifelse</span>(seg<span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">$</span>grade <span class="sc" style="color: #5E5E5E;
+background-color: null;
+font-style: inherit;">==</span> <span class="st" style="color: #20794D;
+background-color: null;
+font-style: inherit;">"G"</span>, <span class="fl" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">25e6</span>, <span class="dv" style="color: #AD0000;
+background-color: null;
+font-style: inherit;">0</span>))</span></code></pre></div></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>                                                             rule passed
+1                    Total amount lent must not exceed the budget  FALSE
+2 Total expected loss must be at most 6% of the total amount lent  FALSE
+3        No grade may hold more than 30% of the total amount lent  FALSE
+4                       No grade may receive more than its demand  FALSE
+5                          No grade may receive a negative amount   TRUE</code></pre>
+</div>
+</div>
+<p>However, passing these controls shows that the answer <strong>follows the rules specified</strong>, not that it is the <strong>best</strong> answer. A model with an extra constraint, or one that lends nothing, could still pass. Hence, some manual review and scenario testing is required.</p>
+</section>
+<section id="further-reading" class="level2">
+<h2 class="anchored" data-anchor-id="further-reading">Further Reading</h2>
+<ul>
+<li><a href="https://ellmer.tidyverse.org/"><code>ellmer</code> documentation</a></li>
+<li><a href="https://dirkschumacher.github.io/ompr/"><code>ompr</code> documentation</a> and <a href="https://dirkschumacher.github.io/ompr/reference/index.html">function reference</a></li>
+<li><a href="https://github.com/dirkschumacher/ompr.roi"><code>ompr.roi</code> on GitHub</a>, the bridge from <code>ompr</code> to ROI solvers such as GLPK</li>
+<li><a href="../posts/building-particle-swarm-optimizer.html">Particle swarm optimisation from scratch</a> for a derivative-free alternative to LP</li>
+<li><a href="../posts/portfolio_optimisation_pso.html">Portfolio optimisation with PSO</a></li>
+</ul>
+
+
+</section>
+
+ ]]></description>
+  <category>R</category>
+  <category>Optimization</category>
+  <category>LLMs</category>
+  <category>ellmer</category>
+  <category>ompr</category>
+  <category>Credit Risk Analytics</category>
+  <guid>https://rtichoke.netlify.app/posts/llm-written-optimisation-models.html</guid>
+  <pubDate>Thu, 26 Nov 2026 18:30:00 GMT</pubDate>
+  <media:content url="https://rtichoke.netlify.app/images/llm-optimisation.png" medium="image" type="image/png" height="60" width="144"/>
+</item>
 <item>
   <title>Tabular Foundation Models: A First Look with TabICL</title>
   <link>https://rtichoke.netlify.app/posts/tabular-foundation-models-tabicl.html</link>
@@ -1336,18 +3504,18 @@ font-style: inherit;">"2G"</span>)</span></code></pre></div></div>
 H2O is not running yet, starting it now...
 
 Note:  In case of errors look at the following log files:
-    C:\Users\RIDDHI~1\AppData\Local\Temp\Rtmp8G4u9C\filec0caad7dcc/h2o_Riddhiman_Roy_started_from_r.out
-    C:\Users\RIDDHI~1\AppData\Local\Temp\Rtmp8G4u9C\filec0c1660783f/h2o_Riddhiman_Roy_started_from_r.err
+    C:\Users\RIDDHI~1\AppData\Local\Temp\Rtmp4KM7s3\file60306e714396/h2o_Riddhiman_Roy_started_from_r.out
+    C:\Users\RIDDHI~1\AppData\Local\Temp\Rtmp4KM7s3\file60307b6d48c4/h2o_Riddhiman_Roy_started_from_r.err
 
 
 Starting H2O JVM and connecting:  Connection successful!
 
 R is connected to the H2O cluster: 
-    H2O cluster uptime:         2 seconds 276 milliseconds 
+    H2O cluster uptime:         2 seconds 208 milliseconds 
     H2O cluster timezone:       Asia/Kolkata 
     H2O data parsing timezone:  UTC 
     H2O cluster version:        3.44.0.3 
-    H2O cluster version age:    2 years, 3 months and 23 days 
+    H2O cluster version age:    2 years, 6 months and 29 days 
     H2O cluster name:           H2O_started_from_R_Riddhiman_Roy_axb153 
     H2O cluster total nodes:    1 
     H2O cluster total memory:   1.98 GB 
@@ -1358,7 +3526,7 @@ R is connected to the H2O cluster:
     H2O Connection port:        54321 
     H2O Connection proxy:       NA 
     H2O Internal Security:      FALSE 
-    R Version:                  R version 4.5.3 (2026-03-11 ucrt) </code></pre>
+    R Version:                  R version 4.6.0 (2026-04-24 ucrt) </code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb18" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb18-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -1422,8 +3590,8 @@ font-style: inherit;">42</span></span>
 <span id="cb18-14">)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>
-22:11:38.3: AutoML: XGBoost is not available; skipping it.
-22:11:39.171: _min_rows param, The dataset size is too small to split for min_rows=100.0: must have at least 200.0 (weighted) rows, but have only 105.0.</code></pre>
+23:00:48.932: AutoML: XGBoost is not available; skipping it.
+23:00:50.116: _min_rows param, The dataset size is too small to split for min_rows=100.0: must have at least 200.0 (weighted) rows, but have only 105.0.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb20" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb20-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -1443,17 +3611,17 @@ background-color: null;
 font-style: inherit;">5</span>)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>                                                 model_id mean_per_class_error
-1    DeepLearning_grid_1_AutoML_1_20260412_221137_model_1           0.03988095
-2                          GBM_2_AutoML_1_20260412_221137           0.05029762
-3                          GLM_1_AutoML_1_20260412_221137           0.05029762
-4    StackedEnsemble_AllModels_1_AutoML_1_20260412_221137           0.05982143
-5 StackedEnsemble_BestOfFamily_1_AutoML_1_20260412_221137           0.05982143
+1    StackedEnsemble_AllModels_1_AutoML_1_20260719_230048           0.03988095
+2    DeepLearning_grid_1_AutoML_1_20260719_230048_model_1           0.03988095
+3 StackedEnsemble_BestOfFamily_1_AutoML_1_20260719_230048           0.03988095
+4                          GLM_1_AutoML_1_20260719_230048           0.05029762
+5                          GBM_2_AutoML_1_20260719_230048           0.05029762
      logloss      rmse        mse
-1 0.10262590 0.1802887 0.03250400
-2 0.13688347 0.1981121 0.03924839
-3 0.09073184 0.1736624 0.03015862
-4 0.12933104 0.2002635 0.04010548
-5 0.11828660 0.1921656 0.03692762</code></pre>
+1 0.12629191 0.1923814 0.03701059
+2 0.10216016 0.1735837 0.03013131
+3 0.12223946 0.1933165 0.03737129
+4 0.09073184 0.1736624 0.03015862
+5 0.13688347 0.1981121 0.03924839</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb22" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb22-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -2176,7 +4344,7 @@ font-style: inherit;">3</span>)</span>
 <pre><code># A tibble: 2 × 3
   pair                                         tfidf_cosine dense_cosine
   &lt;chr&gt;                                               &lt;dbl&gt;        &lt;dbl&gt;
-1 doc1 vs doc2 (different words, same meaning)            0        0.733
+1 doc1 vs doc2 (different words, same meaning)            0        0.756
 2 doc1 vs doc3 (identical)                                1        1    </code></pre>
 </div>
 </div>
@@ -2803,9 +4971,16 @@ font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
 background-color: null;
 font-style: inherit;">chat</span>(query)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Unfortunately, based on the document store, I was unable to find any 
-information specifically detailing what triggers a loan to move to Stage 2 
-under IFRS9.</code></pre>
+<pre><code>Based on the document store, I did not retrieve any information that 
+specifically mentions when a loan moves to Stage 2 under IFRS 9. The retrieved 
+context only contains general information about loan classifications and 
+provisioning for non-performing loans, but it does not provide specific 
+guidance on the criteria for transitioning loans between stages under IFRS 9.
+
+Therefore, since the answer is not in the retrieved context, the correct 
+response would be:
+
+"Not available based on retrievable data.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb21" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb21-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -2827,29 +5002,34 @@ font-style: inherit;">$</span><span class="fu" style="color: #4758AB;
 background-color: null;
 font-style: inherit;">chat</span>(query)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Under IFRS 9, a loan moves from Stage 1 (measured at amortised cost) to Stage 2
-when the credit risk on the loan increases due to the borrower's default or 
-impaired credit status.
+<pre><code>Under International Financial Reporting Standards (IFRS) 9, loans are accounted
+for using the "General Approach" (also known as the "incurred loss approach"), 
+which has three stages:
 
- Specifically, the criteria for moving a loan to Stage 2 are as follows:
+1. **Stage 1**: Expected credit loss in default is expected to be low.
+2. **Stage 2**: There is a higher probability that the loan will default, and 
+the expected loss may be significant.
+3. **Stage 3**: The credit loss is probable.
 
-1. **Default occurs**: The entity assumes that the debtor is unlikely to pay in
-full unless the parties to the contract agree to a concession (i.e., 
-restructuring). However, if the underlying contractual cash flows are not 
-directly affected by the default and there's no significant increase in credit 
-risk due to other reasons (e.g., debtors' financial difficulties), then it does
-not imply that the loan should move to Stage 2.
-   
-2. **30+ days past-due payments**: The loan moves to stage 2 when the borrower 
-is 90 or more days past due on amounts exceeding their expected credit loss 
-amount from previous periods and no repayments have been made since they went 
-overboard.
+To move from Stage 1 to Stage 2, an entity typically assesses whether there are
+indicators of impairment. Some examples of triggers for staging a loan from 
+Stage 1 to Stage 2 under IFRS 9 include:
 
+* A significant increase in the borrower's credit risk assessment or its rating
+(e.g., due to a change in their business risk profile, industry outlook, or 
+financial performance).
+* Material changes to a borrower's credit characteristics, such as collateral 
+values, guarantor support, or other security levels.
+* Negative trends in the economy or economic indicators affecting the customer 
+demographics/industrial segment of borrowers (local market conditions for 
+example).
+ 
+If these triggers occur, an entity will typically re-assess its expectations 
+around loan repayment and may recognize a larger expected credit loss reserve 
+in Stage 2.
 
-
-   If the initial loss event results in a significant increase of the credit 
-risk, the entity has grounds to recognize an allowance for expected credit 
-losses.</code></pre>
+Note: The assessment is subjective, and each instance must be judged 
+independently based on specific circumstances.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb23" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb23-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -2873,8 +5053,8 @@ font-style: inherit;">c</span>(answer_rag, answer_naive)</span>
 <pre><code># A tibble: 2 × 2
   approach       answer                                                         
   &lt;chr&gt;          &lt;chr&gt;                                                          
-1 RAG (grounded) "Unfortunately, based on the document store, I was unable to f…
-2 No RAG (naive) "Under IFRS 9, a loan moves from Stage 1 (measured at amortise…</code></pre>
+1 RAG (grounded) "Based on the document store, I did not retrieve any informati…
+2 No RAG (naive) "Under International Financial Reporting Standards (IFRS) 9, l…</code></pre>
 </div>
 </div>
 <p>The RAG answer cites the specific IFRS 9 trigger from the corpus. The naive answer while broadly correct lacks grounding, and for certain edge cases could hallucinate and quote triggers that might not exist. Grounding the LLM with retrieved context helps keep it aligned with the source material.</p>
@@ -2959,36 +5139,39 @@ background-color: null;
 font-style: inherit;">map_chr</span>(questions, ask_rag)</span>
 <span id="cb25-22">)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>A significant increase in credit risk relative to initial recognition triggers 
-an IFRS 9 Stage 2 migration. This can be due to changes in macroeconomic 
-conditions, shifts in the applicant population, or actual payment defaults.</code></pre>
+<pre><code>{"name": "search_store_001", "parameters": {"text": ["IFRS 9 Stage 2 
+migration", ]}}</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Based on the tool call output, a loan is typically considered non-performing 
-when payments have stopped or been significantly delayed. Further, specific 
-criteria such as a payment more than 90 days past due can also trigger a 
-non-performing loan classification requiring full provisioning.</code></pre>
+<pre><code>A loan is typically classified as non-performing when there has been a 
+significant increase in credit risk relative to initial recognition, such as a 
+payment more than 90 days past due. More specifically:
+
+* When a counterparty fails to meet its contractual payment obligations.
+* When objective evidence of impairment exists, including default events or 
+bankruptcy proceedings.
+
+Note that specific criteria may vary depending on the financial institution's 
+credit policy and applicable accounting standards (e.g., IFRS 9).</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>The Capital Conservation Buffer requirement is a regulatory minimum that banks 
-must hold, requiring them to maintain a Common Equity Tier 1 ratio of at least 
-4.5% (or 7% for G-SIABS and intermediary institutions). This buffer was 
-introduced as part of the Basel III reforms and is intended to help banks build
-stronger capital positions during times of economic stress, allowing them to 
-absorb potential losses without diluting shareholders' equity.</code></pre>
+<pre><code>The Capital Conservation Buffer requires banks to hold a minimum Common Equity 
+Tier 1 ratio of 2.5% above the regulatory minimum.</code></pre>
 </div>
 <div class="cell-output cell-output-stdout">
-<pre><code>The credit scorecard is recalibrated quarterly.</code></pre>
+<pre><code>The credit scorecard is recalibrated quarterly. This ensures that it reflects 
+shifts in the applicant population and macroeconomic conditions, helping to 
+maintain its accuracy and effectiveness in assessing creditworthiness.</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb30" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb30-1">qa_results</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code># A tibble: 4 × 2
   question                                             answer                   
   &lt;chr&gt;                                                &lt;chr&gt;                    
-1 What triggers an IFRS 9 Stage 2 migration?           A significant increase i…
-2 When is a loan classified as non-performing?         Based on the tool call o…
-3 What is the Capital Conservation Buffer requirement? The Capital Conservation…
-4 How often is the credit scorecard recalibrated?      The credit scorecard is …</code></pre>
+1 What triggers an IFRS 9 Stage 2 migration?           "{\"name\": \"search_sto…
+2 When is a loan classified as non-performing?         "A loan is typically cla…
+3 What is the Capital Conservation Buffer requirement? "The Capital Conservatio…
+4 How often is the credit scorecard recalibrated?      "The credit scorecard is…</code></pre>
 </div>
 </div>
 <p>This process can be repeated as documentation is updated, ensuring the tool remains current. The local Ollama setup means this can be done without any API keys or costs, making it ideal for internal use cases.</p>
@@ -3216,8 +5399,8 @@ font-style: inherit;">FALSE</span></span>
 background-color: null;
 font-style: inherit;">datatable</span>(text_df)</span></code></pre></div></div>
 <div class="cell-output-display">
-<div class="datatables html-widget html-fill-item" id="htmlwidget-1ea19d8de37340fbac79" style="width:100%;height:auto;"></div>
-<script type="application/json" data-for="htmlwidget-1ea19d8de37340fbac79">{"x":{"filter":"none","vertical":false,"data":[["1","2","3","4","5"],["Customer service was excellent and responsive.","Product quality is poor. Very disappointed.","Shipping was fast. Happy with my purchase.","Price is too high for the quality received.","Great value for money. Would recommend!"],[5,2,4,2,5],["Electronics","Clothing","Electronics","Clothing","Electronics"],["2025-01-15","2025-02-20","2025-03-10","2025-04-05","2025-05-12"]],"container":"<table class=\"display\">\n  <thead>\n    <tr>\n      <th> <\/th>\n      <th>text<\/th>\n      <th>rating<\/th>\n      <th>product_category<\/th>\n      <th>review_date<\/th>\n    <\/tr>\n  <\/thead>\n<\/table>","options":{"columnDefs":[{"className":"dt-right","targets":2},{"orderable":false,"targets":0},{"name":" ","targets":0},{"name":"text","targets":1},{"name":"rating","targets":2},{"name":"product_category","targets":3},{"name":"review_date","targets":4}],"order":[],"autoWidth":false,"orderClasses":false}},"evals":[],"jsHooks":[]}</script>
+<div class="datatables html-widget html-fill-item" id="htmlwidget-fc5658d7aa3415d32afe" style="width:100%;height:auto;"></div>
+<script type="application/json" data-for="htmlwidget-fc5658d7aa3415d32afe">{"x":{"filter":"none","vertical":false,"data":[["1","2","3","4","5"],["Customer service was excellent and responsive.","Product quality is poor. Very disappointed.","Shipping was fast. Happy with my purchase.","Price is too high for the quality received.","Great value for money. Would recommend!"],[5,2,4,2,5],["Electronics","Clothing","Electronics","Clothing","Electronics"],["2025-01-15","2025-02-20","2025-03-10","2025-04-05","2025-05-12"]],"container":"<table class=\"display\">\n  <thead>\n    <tr>\n      <th> <\/th>\n      <th>text<\/th>\n      <th>rating<\/th>\n      <th>product_category<\/th>\n      <th>review_date<\/th>\n    <\/tr>\n  <\/thead>\n<\/table>","options":{"columnDefs":[{"className":"dt-right","targets":2},{"orderable":false,"targets":0},{"name":" ","targets":0},{"name":"text","targets":1},{"name":"rating","targets":2},{"name":"product_category","targets":3},{"name":"review_date","targets":4}],"order":[],"autoWidth":false,"orderClasses":false}},"evals":[],"jsHooks":[]}</script>
 </div>
 </div>
 <div class="cell">
@@ -6995,11 +9178,11 @@ font-style: inherit;">item</span>(), </span>
 <span id="cb7-95"></span>
 <span id="cb7-96">}</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Epoch 1 - Train Loss: 0.8733, Val Loss: 0.7528, Val Acc: 0.707
-Epoch 25 - Train Loss: 0.3545, Val Loss: 0.3434, Val Acc: 0.829
-Epoch 50 - Train Loss: 0.1423, Val Loss: 0.1495, Val Acc: 0.914
-Epoch 75 - Train Loss: 0.0743, Val Loss: 0.0770, Val Acc: 0.971
-Epoch 100 - Train Loss: 0.0506, Val Loss: 0.0540, Val Acc: 0.993</code></pre>
+<pre><code>Epoch 1 - Train Loss: 0.7679, Val Loss: 0.6687, Val Acc: 0.421
+Epoch 25 - Train Loss: 0.2620, Val Loss: 0.2570, Val Acc: 0.893
+Epoch 50 - Train Loss: 0.0837, Val Loss: 0.0745, Val Acc: 0.979
+Epoch 75 - Train Loss: 0.0475, Val Loss: 0.0511, Val Acc: 0.986
+Epoch 100 - Train Loss: 0.0353, Val Loss: 0.0444, Val Acc: 0.986</code></pre>
 </div>
 </div>
 </section>
@@ -7292,12 +9475,12 @@ background-color: null;
 font-style: inherit;">print</span>(performance_results)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>            Task          Metric   Value
-1     Regression Test Loss (MSE)  0.0581
-2     Regression            RMSE  0.2410
-3     Regression       R-squared  0.9337
-4 Classification Test Loss (BCE)  0.0672
-5 Classification        Accuracy 98.0000
-6 Classification             AUC 99.8900</code></pre>
+1     Regression Test Loss (MSE)  0.0407
+2     Regression            RMSE  0.2016
+3     Regression       R-squared  0.9477
+4 Classification Test Loss (BCE)  0.0510
+5 Classification        Accuracy 98.6700
+6 Classification             AUC 99.9400</code></pre>
 </div>
 </div>
 </section>
@@ -8188,13 +10371,13 @@ background-color: null;
 font-style: inherit;">squeeze</span>())</span>
 <span id="cb3-13">  ))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>           x           y
-1 -0.5029879  0.72672260
-2  0.3603297  3.03006315
-3 -0.7491210 -0.16518912
-4  0.4592928  3.62234831
-5 -0.9445271 -0.53404784
-6 -0.6450698 -0.03284352</code></pre>
+<pre><code>           x         y
+1  0.2753801  2.789203
+2  0.7976708  4.444763
+3 -2.5292332 -5.217783
+4 -0.1811077  1.313051
+5 -2.1584542 -4.372156
+6  0.1204314  2.014952</code></pre>
 </div>
 </div>
 </section>
@@ -8890,10 +11073,10 @@ background-color: null;
 font-style: inherit;">print</span>(performance_summary)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>                   Metric      Value
-1      Mean Squared Error 0.07258863
-2 Root Mean Squared Error 0.26942277
-3     Mean Absolute Error 0.20909352
-4               R-squared 0.98945807</code></pre>
+1      Mean Squared Error 0.09108387
+2 Root Mean Squared Error 0.30180104
+3     Mean Absolute Error 0.22912676
+4               R-squared 0.99159464</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb13-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -9290,7 +11473,7 @@ font-style: inherit;">\n\n</span><span class="st" style="color: #20794D;
 background-color: null;
 font-style: inherit;">"</span>)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Bias value: 0.4501266 1.049943 -0.2803005 0.9984597 0.02381029 -0.06140234 0.8963317 0.6660866 </code></pre>
+<pre><code>Bias value: -0.3651265 1.511045 -0.8437909 -0.4790628 0.1560887 -0.8598965 -0.1695607 0.1507583 </code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb26" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb26-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -9316,14 +11499,14 @@ background-color: null;
 font-style: inherit;">4</span>))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>        [,1]
-[1,] -0.1249
-[2,]  0.6636
-[3,]  1.2828
-[4,]  0.3982
-[5,]  1.0862
-[6,] -1.5142
-[7,]  0.3573
-[8,] -1.1234</code></pre>
+[1,] -0.5380
+[2,]  1.1316
+[3,] -0.0922
+[4,] -1.7453
+[5,]  1.1420
+[6,]  0.2002
+[7,]  1.3589
+[8,] -0.9909</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb30" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb30-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -9350,7 +11533,7 @@ font-style: inherit;">round</span>(layer2_bias, <span class="dv" style="color: #
 background-color: null;
 font-style: inherit;">4</span>))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1]  0.4501  1.0499 -0.2803  0.9985  0.0238 -0.0614  0.8963  0.6661</code></pre>
+<pre><code>[1] -0.3651  1.5110 -0.8438 -0.4791  0.1561 -0.8599 -0.1696  0.1508</code></pre>
 </div>
 </div>
 </section>
@@ -9979,7 +12162,7 @@ font-style: inherit;">/</span><span class="fu" style="color: #4758AB;
 background-color: null;
 font-style: inherit;">mean</span>(sample_means)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] 0.01020788</code></pre>
+<pre><code>[1] 0.01012959</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb3-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -9989,7 +12172,7 @@ font-style: inherit;">/</span><span class="fu" style="color: #4758AB;
 background-color: null;
 font-style: inherit;">mean</span>(sample_75_quantile)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] 0.01266596</code></pre>
+<pre><code>[1] 0.01284832</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb5-1"><span class="fu" style="color: #4758AB;
 background-color: null;
@@ -9999,7 +12182,7 @@ font-style: inherit;">/</span><span class="fu" style="color: #4758AB;
 background-color: null;
 font-style: inherit;">mean</span>(sample_75_quantile)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] 0.01939092</code></pre>
+<pre><code>[1] 0.01945888</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb7-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -10254,9 +12437,9 @@ font-style: inherit;">3</span>)</span></code></pre></div></div>
 <pre><code># A tibble: 3 × 2
   splits               id          
   &lt;list&gt;               &lt;chr&gt;       
-1 &lt;split [10000/3697]&gt; Bootstrap001
-2 &lt;split [10000/3696]&gt; Bootstrap002
-3 &lt;split [10000/3639]&gt; Bootstrap003</code></pre>
+1 &lt;split [10000/3735]&gt; Bootstrap001
+2 &lt;split [10000/3746]&gt; Bootstrap002
+3 &lt;split [10000/3653]&gt; Bootstrap003</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb13-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -10268,7 +12451,7 @@ background-color: null;
 font-style: inherit;">1</span>]]</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>&lt;Analysis/Assess/Total&gt;
-&lt;10000/3697/10000&gt;</code></pre>
+&lt;10000/3735/10000&gt;</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb15" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb15-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -10296,11 +12479,11 @@ background-color: null;
 font-style: inherit;">5</span>]</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>     V1        id member_id loan_amnt funded_amnt
-1 14192  46702803        -1     13050       13050
-2 31933  91397132        -1     10000       10000
-3 79661 125260410        -1      8650        8650
-4 79515  54535222        -1      2700        2700
-5 24356  12686393        -1     35000       35000</code></pre>
+1 45222  36360957        -1      4000        4000
+2 85913  97505915        -1      1400        1400
+3 30962  64190439        -1     22000       22000
+4 42817 131987879        -1     15000       15000
+5 44609    462890        -1      4750        4750</code></pre>
 </div>
 </div>
 <p>Each bootstrap sample consists of random draws with replacement from the original dataset, creating controlled variations that effectively reveal model sensitivity to different data compositions.</p>
@@ -10400,7 +12583,7 @@ font-style: inherit;">range</span>(pred)  <span class="co" style="color: #5E5E5E
 background-color: null;
 font-style: inherit;"># Output is on log odds scale</span></span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] -27.884057   1.082999</code></pre>
+<pre><code>[1] -24.809933   1.265889</code></pre>
 </div>
 </div>
 <p>The function returns predictions in log-odds format, which will subsequently be transformed to a more intuitive credit score scale in later steps.</p>
@@ -10452,7 +12635,7 @@ font-style: inherit;">do.call</span>(c, output)</span>
 background-color: null;
 font-style: inherit;">range</span>(boot_preds)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] -132.89625    3.16478</code></pre>
+<pre><code>[1] -119.551841    3.258949</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb21" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb21-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -10493,7 +12676,7 @@ font-style: inherit;">&lt;-</span> q_low</span>
 background-color: null;
 font-style: inherit;">range</span>(boot_preds)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] -5.0670232 -0.2304028</code></pre>
+<pre><code>[1] -5.0512822 -0.2327916</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb23" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb23-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -10527,12 +12710,12 @@ background-color: null;
 font-style: inherit;">head</span>(boot_preds)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>       pred id
-1 -1.415344  1
-2 -2.363616  1
-3 -1.758686  1
-4 -2.551845  1
-5 -4.488183  1
-6 -1.690804  1</code></pre>
+1 -2.695236  1
+2 -1.939065  1
+3 -2.163183  1
+4 -1.180456  1
+5 -1.620536  1
+6 -4.567109  1</code></pre>
 </div>
 </div>
 <p>Here, let’s apply the logistic regression model to each bootstrap sample and collect the resulting predictions. Extreme values beyond the 1st and 99th percentiles are then truncated to remove outliers — the same capping approach used in production credit models.</p>
@@ -15887,7 +18070,7 @@ font-style: inherit;"># Check the result (global minimum should be at (1,1))</sp
 background-color: null;
 font-style: inherit;">$</span>obj_loc</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] "1.00006149526099,0.999980596362949"</code></pre>
+<pre><code>[1] "0.999993503801879,1.00000730109038"</code></pre>
 </div>
 </div>
 </section>
@@ -17123,8 +19306,8 @@ background-color: null;
 font-style: inherit;">cor</span>(new_random)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>          [,1]      [,2]
-[1,] 1.0000000 0.3303928
-[2,] 0.3303928 1.0000000</code></pre>
+[1,] 1.0000000 0.2747057
+[2,] 0.2747057 1.0000000</code></pre>
 </div>
 </div>
 <p>The resulting <code>new_random</code> matrix contains values exhibiting approximately the target correlation structure.</p>
@@ -18207,9 +20390,9 @@ font-style: inherit;">levels</span>(test<span class="sc" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">$</span>bins)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code> [1] "[-5.59,-3.36]" "(-3.36,-2.91]" "(-2.91,-2.62]" "(-2.62,-2.42]"
- [5] "(-2.42,-2.24]" "(-2.24,-2.07]" "(-2.07,-1.87]" "(-1.87,-1.61]"
- [9] "(-1.61,-1.22]" "(-1.22,1.39]" </code></pre>
+<pre><code> [1] "[-14,-3.3]"    "(-3.3,-2.89]"  "(-2.89,-2.61]" "(-2.61,-2.39]"
+ [5] "(-2.39,-2.22]" "(-2.22,-2.03]" "(-2.03,-1.81]" "(-1.81,-1.57]"
+ [9] "(-1.57,-1.2]"  "(-1.2,5.1]"   </code></pre>
 </div>
 </div>
 </section>
@@ -18294,74 +20477,74 @@ font-style: inherit;">kable</span>(gains_table)</span></code></pre></div></div>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">[-5.59,-3.36]</td>
+<td style="text-align: left;">[-14,-3.3]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">4</td>
-<td style="text-align: right;">296</td>
-<td style="text-align: left;">1.3%</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">294</td>
+<td style="text-align: left;">2.0%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-3.36,-2.91]</td>
+<td style="text-align: left;">(-3.3,-2.89]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">9</td>
-<td style="text-align: right;">291</td>
-<td style="text-align: left;">3.0%</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;">289</td>
+<td style="text-align: left;">3.7%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.91,-2.62]</td>
+<td style="text-align: left;">(-2.89,-2.61]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">16</td>
-<td style="text-align: right;">284</td>
-<td style="text-align: left;">5.3%</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">290</td>
+<td style="text-align: left;">3.3%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.62,-2.42]</td>
+<td style="text-align: left;">(-2.61,-2.39]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">15</td>
-<td style="text-align: right;">285</td>
-<td style="text-align: left;">5.0%</td>
+<td style="text-align: right;">20</td>
+<td style="text-align: right;">280</td>
+<td style="text-align: left;">6.7%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.42,-2.24]</td>
+<td style="text-align: left;">(-2.39,-2.22]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">27</td>
-<td style="text-align: right;">273</td>
-<td style="text-align: left;">9.0%</td>
+<td style="text-align: right;">32</td>
+<td style="text-align: right;">268</td>
+<td style="text-align: left;">10.7%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.24,-2.07]</td>
+<td style="text-align: left;">(-2.22,-2.03]</td>
 <td style="text-align: right;">300</td>
 <td style="text-align: right;">34</td>
 <td style="text-align: right;">266</td>
 <td style="text-align: left;">11.3%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.07,-1.87]</td>
+<td style="text-align: left;">(-2.03,-1.81]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">53</td>
-<td style="text-align: right;">247</td>
-<td style="text-align: left;">17.7%</td>
+<td style="text-align: right;">43</td>
+<td style="text-align: right;">257</td>
+<td style="text-align: left;">14.3%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.87,-1.61]</td>
+<td style="text-align: left;">(-1.81,-1.57]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">48</td>
-<td style="text-align: right;">252</td>
-<td style="text-align: left;">16.0%</td>
+<td style="text-align: right;">47</td>
+<td style="text-align: right;">253</td>
+<td style="text-align: left;">15.7%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-1.61,-1.22]</td>
+<td style="text-align: left;">(-1.57,-1.2]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">60</td>
-<td style="text-align: right;">240</td>
-<td style="text-align: left;">20.0%</td>
+<td style="text-align: right;">56</td>
+<td style="text-align: right;">244</td>
+<td style="text-align: left;">18.7%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.22,1.39]</td>
+<td style="text-align: left;">(-1.2,5.1]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">82</td>
-<td style="text-align: right;">218</td>
-<td style="text-align: left;">27.3%</td>
+<td style="text-align: right;">77</td>
+<td style="text-align: right;">223</td>
+<td style="text-align: left;">25.7%</td>
 </tr>
 </tbody>
 </table>
@@ -18447,101 +20630,101 @@ font-style: inherit;">kable</span>(gains_table)</span></code></pre></div></div>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">[-5.59,-3.36]</td>
+<td style="text-align: left;">[-14,-3.3]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">4</td>
-<td style="text-align: right;">296</td>
-<td style="text-align: left;">1.3%</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">294</td>
+<td style="text-align: left;">2.0%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.0114943</td>
-<td style="text-align: right;">0.1116139</td>
+<td style="text-align: right;">0.0178571</td>
+<td style="text-align: right;">0.1103604</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-3.36,-2.91]</td>
+<td style="text-align: left;">(-3.3,-2.89]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">9</td>
-<td style="text-align: right;">291</td>
-<td style="text-align: left;">3.0%</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;">289</td>
+<td style="text-align: left;">3.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.0373563</td>
-<td style="text-align: right;">0.2213424</td>
+<td style="text-align: right;">0.0505952</td>
+<td style="text-align: right;">0.2188438</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.91,-2.62]</td>
+<td style="text-align: left;">(-2.89,-2.61]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">16</td>
-<td style="text-align: right;">284</td>
-<td style="text-align: left;">5.3%</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">290</td>
+<td style="text-align: left;">3.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.0833333</td>
-<td style="text-align: right;">0.3284314</td>
+<td style="text-align: right;">0.0803571</td>
+<td style="text-align: right;">0.3277027</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.62,-2.42]</td>
+<td style="text-align: left;">(-2.61,-2.39]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">15</td>
-<td style="text-align: right;">285</td>
-<td style="text-align: left;">5.0%</td>
+<td style="text-align: right;">20</td>
+<td style="text-align: right;">280</td>
+<td style="text-align: left;">6.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.1264368</td>
-<td style="text-align: right;">0.4358974</td>
+<td style="text-align: right;">0.1398810</td>
+<td style="text-align: right;">0.4328078</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.42,-2.24]</td>
+<td style="text-align: left;">(-2.39,-2.22]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">27</td>
-<td style="text-align: right;">273</td>
-<td style="text-align: left;">9.0%</td>
+<td style="text-align: right;">32</td>
+<td style="text-align: right;">268</td>
+<td style="text-align: left;">10.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.2040230</td>
-<td style="text-align: right;">0.5388386</td>
+<td style="text-align: right;">0.2351190</td>
+<td style="text-align: right;">0.5334084</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.24,-2.07]</td>
+<td style="text-align: left;">(-2.22,-2.03]</td>
 <td style="text-align: right;">300</td>
 <td style="text-align: right;">34</td>
 <td style="text-align: right;">266</td>
 <td style="text-align: left;">11.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.3017241</td>
-<td style="text-align: right;">0.6391403</td>
+<td style="text-align: right;">0.3363095</td>
+<td style="text-align: right;">0.6332583</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.07,-1.87]</td>
+<td style="text-align: left;">(-2.03,-1.81]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">53</td>
-<td style="text-align: right;">247</td>
-<td style="text-align: left;">17.7%</td>
+<td style="text-align: right;">43</td>
+<td style="text-align: right;">257</td>
+<td style="text-align: left;">14.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.4540230</td>
-<td style="text-align: right;">0.7322775</td>
+<td style="text-align: right;">0.4642857</td>
+<td style="text-align: right;">0.7297297</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.87,-1.61]</td>
+<td style="text-align: left;">(-1.81,-1.57]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">48</td>
-<td style="text-align: right;">252</td>
-<td style="text-align: left;">16.0%</td>
+<td style="text-align: right;">47</td>
+<td style="text-align: right;">253</td>
+<td style="text-align: left;">15.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.5919540</td>
-<td style="text-align: right;">0.8273002</td>
+<td style="text-align: right;">0.6041667</td>
+<td style="text-align: right;">0.8246997</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-1.61,-1.22]</td>
+<td style="text-align: left;">(-1.57,-1.2]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">60</td>
-<td style="text-align: right;">240</td>
-<td style="text-align: left;">20.0%</td>
+<td style="text-align: right;">56</td>
+<td style="text-align: right;">244</td>
+<td style="text-align: left;">18.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: right;">0.7643678</td>
-<td style="text-align: right;">0.9177979</td>
+<td style="text-align: right;">0.7708333</td>
+<td style="text-align: right;">0.9162913</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.22,1.39]</td>
+<td style="text-align: left;">(-1.2,5.1]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">82</td>
-<td style="text-align: right;">218</td>
-<td style="text-align: left;">27.3%</td>
+<td style="text-align: right;">77</td>
+<td style="text-align: right;">223</td>
+<td style="text-align: left;">25.7%</td>
 <td style="text-align: left;">10.0%</td>
 <td style="text-align: right;">1.0000000</td>
 <td style="text-align: right;">1.0000000</td>
@@ -18676,134 +20859,134 @@ font-style: inherit;">kable</span>(gains_table)</span></code></pre></div></div>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">[-5.59,-3.36]</td>
+<td style="text-align: left;">[-14,-3.3]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">4</td>
-<td style="text-align: right;">296</td>
-<td style="text-align: left;">1.3%</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">294</td>
+<td style="text-align: left;">2.0%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">1.1%</td>
-<td style="text-align: left;">11.2%</td>
-<td style="text-align: right;">0.10</td>
-<td style="text-align: left;">1%</td>
-<td style="text-align: left;">1.3%</td>
+<td style="text-align: left;">1.8%</td>
+<td style="text-align: left;">11.0%</td>
+<td style="text-align: right;">0.09</td>
+<td style="text-align: left;">2%</td>
+<td style="text-align: left;">2.0%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-3.36,-2.91]</td>
+<td style="text-align: left;">(-3.3,-2.89]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">9</td>
-<td style="text-align: right;">291</td>
-<td style="text-align: left;">3.0%</td>
-<td style="text-align: left;">10.0%</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;">289</td>
 <td style="text-align: left;">3.7%</td>
-<td style="text-align: left;">22.1%</td>
-<td style="text-align: right;">0.18</td>
-<td style="text-align: left;">4%</td>
-<td style="text-align: left;">2.2%</td>
+<td style="text-align: left;">10.0%</td>
+<td style="text-align: left;">5.1%</td>
+<td style="text-align: left;">21.9%</td>
+<td style="text-align: right;">0.17</td>
+<td style="text-align: left;">5%</td>
+<td style="text-align: left;">2.8%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.91,-2.62]</td>
+<td style="text-align: left;">(-2.89,-2.61]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">16</td>
-<td style="text-align: right;">284</td>
-<td style="text-align: left;">5.3%</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">290</td>
+<td style="text-align: left;">3.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">8.3%</td>
+<td style="text-align: left;">8.0%</td>
 <td style="text-align: left;">32.8%</td>
 <td style="text-align: right;">0.25</td>
 <td style="text-align: left;">8%</td>
-<td style="text-align: left;">3.2%</td>
+<td style="text-align: left;">3.0%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.62,-2.42]</td>
+<td style="text-align: left;">(-2.61,-2.39]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">15</td>
-<td style="text-align: right;">285</td>
-<td style="text-align: left;">5.0%</td>
+<td style="text-align: right;">20</td>
+<td style="text-align: right;">280</td>
+<td style="text-align: left;">6.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">12.6%</td>
-<td style="text-align: left;">43.6%</td>
-<td style="text-align: right;">0.31</td>
-<td style="text-align: left;">13%</td>
-<td style="text-align: left;">3.7%</td>
+<td style="text-align: left;">14.0%</td>
+<td style="text-align: left;">43.3%</td>
+<td style="text-align: right;">0.29</td>
+<td style="text-align: left;">14%</td>
+<td style="text-align: left;">3.9%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.42,-2.24]</td>
+<td style="text-align: left;">(-2.39,-2.22]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">27</td>
-<td style="text-align: right;">273</td>
-<td style="text-align: left;">9.0%</td>
+<td style="text-align: right;">32</td>
+<td style="text-align: right;">268</td>
+<td style="text-align: left;">10.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">20.4%</td>
-<td style="text-align: left;">53.9%</td>
-<td style="text-align: right;">0.33</td>
-<td style="text-align: left;">20%</td>
-<td style="text-align: left;">4.7%</td>
+<td style="text-align: left;">23.5%</td>
+<td style="text-align: left;">53.3%</td>
+<td style="text-align: right;">0.30</td>
+<td style="text-align: left;">24%</td>
+<td style="text-align: left;">5.3%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.24,-2.07]</td>
+<td style="text-align: left;">(-2.22,-2.03]</td>
 <td style="text-align: right;">300</td>
 <td style="text-align: right;">34</td>
 <td style="text-align: right;">266</td>
 <td style="text-align: left;">11.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">30.2%</td>
-<td style="text-align: left;">63.9%</td>
-<td style="text-align: right;">0.34</td>
-<td style="text-align: left;">30%</td>
-<td style="text-align: left;">5.8%</td>
+<td style="text-align: left;">33.6%</td>
+<td style="text-align: left;">63.3%</td>
+<td style="text-align: right;">0.30</td>
+<td style="text-align: left;">34%</td>
+<td style="text-align: left;">6.3%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.07,-1.87]</td>
+<td style="text-align: left;">(-2.03,-1.81]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">53</td>
-<td style="text-align: right;">247</td>
-<td style="text-align: left;">17.7%</td>
+<td style="text-align: right;">43</td>
+<td style="text-align: right;">257</td>
+<td style="text-align: left;">14.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">45.4%</td>
-<td style="text-align: left;">73.2%</td>
-<td style="text-align: right;">0.28</td>
-<td style="text-align: left;">45%</td>
-<td style="text-align: left;">7.5%</td>
+<td style="text-align: left;">46.4%</td>
+<td style="text-align: left;">73.0%</td>
+<td style="text-align: right;">0.27</td>
+<td style="text-align: left;">46%</td>
+<td style="text-align: left;">7.4%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.87,-1.61]</td>
+<td style="text-align: left;">(-1.81,-1.57]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">48</td>
-<td style="text-align: right;">252</td>
-<td style="text-align: left;">16.0%</td>
+<td style="text-align: right;">47</td>
+<td style="text-align: right;">253</td>
+<td style="text-align: left;">15.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">59.2%</td>
-<td style="text-align: left;">82.7%</td>
-<td style="text-align: right;">0.24</td>
-<td style="text-align: left;">59%</td>
-<td style="text-align: left;">8.6%</td>
+<td style="text-align: left;">60.4%</td>
+<td style="text-align: left;">82.5%</td>
+<td style="text-align: right;">0.22</td>
+<td style="text-align: left;">60%</td>
+<td style="text-align: left;">8.5%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-1.61,-1.22]</td>
+<td style="text-align: left;">(-1.57,-1.2]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">60</td>
-<td style="text-align: right;">240</td>
-<td style="text-align: left;">20.0%</td>
+<td style="text-align: right;">56</td>
+<td style="text-align: right;">244</td>
+<td style="text-align: left;">18.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">76.4%</td>
-<td style="text-align: left;">91.8%</td>
+<td style="text-align: left;">77.1%</td>
+<td style="text-align: left;">91.6%</td>
 <td style="text-align: right;">0.15</td>
-<td style="text-align: left;">76%</td>
-<td style="text-align: left;">9.9%</td>
+<td style="text-align: left;">77%</td>
+<td style="text-align: left;">9.6%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.22,1.39]</td>
+<td style="text-align: left;">(-1.2,5.1]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">82</td>
-<td style="text-align: right;">218</td>
-<td style="text-align: left;">27.3%</td>
+<td style="text-align: right;">77</td>
+<td style="text-align: right;">223</td>
+<td style="text-align: left;">25.7%</td>
 <td style="text-align: left;">10.0%</td>
 <td style="text-align: left;">100.0%</td>
 <td style="text-align: left;">100.0%</td>
 <td style="text-align: right;">0.00</td>
 <td style="text-align: left;">100%</td>
-<td style="text-align: left;">11.6%</td>
+<td style="text-align: left;">11.2%</td>
 </tr>
 </tbody>
 </table>
@@ -19110,134 +21293,134 @@ font-style: inherit;">kable</span>(tab)</span></code></pre></div></div>
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;">(-1.22,1.39]</td>
+<td style="text-align: left;">(-1.2,5.1]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">82</td>
-<td style="text-align: right;">218</td>
-<td style="text-align: left;">27.3%</td>
+<td style="text-align: right;">77</td>
+<td style="text-align: right;">223</td>
+<td style="text-align: left;">25.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">23.6%</td>
-<td style="text-align: left;">8.2%</td>
+<td style="text-align: left;">22.9%</td>
+<td style="text-align: left;">8.4%</td>
 <td style="text-align: right;">0.15</td>
-<td style="text-align: left;">24%</td>
-<td style="text-align: left;">27.3%</td>
+<td style="text-align: left;">23%</td>
+<td style="text-align: left;">25.7%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-1.61,-1.22]</td>
+<td style="text-align: left;">(-1.57,-1.2]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">60</td>
-<td style="text-align: right;">240</td>
+<td style="text-align: right;">56</td>
+<td style="text-align: right;">244</td>
+<td style="text-align: left;">18.7%</td>
+<td style="text-align: left;">10.0%</td>
+<td style="text-align: left;">39.6%</td>
+<td style="text-align: left;">17.5%</td>
+<td style="text-align: right;">0.22</td>
+<td style="text-align: left;">40%</td>
+<td style="text-align: left;">22.2%</td>
+</tr>
+<tr class="odd">
+<td style="text-align: left;">(-1.81,-1.57]</td>
+<td style="text-align: right;">300</td>
+<td style="text-align: right;">47</td>
+<td style="text-align: right;">253</td>
+<td style="text-align: left;">15.7%</td>
+<td style="text-align: left;">10.0%</td>
+<td style="text-align: left;">53.6%</td>
+<td style="text-align: left;">27.0%</td>
+<td style="text-align: right;">0.27</td>
+<td style="text-align: left;">54%</td>
 <td style="text-align: left;">20.0%</td>
-<td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">40.8%</td>
-<td style="text-align: left;">17.3%</td>
-<td style="text-align: right;">0.24</td>
-<td style="text-align: left;">41%</td>
-<td style="text-align: left;">23.7%</td>
-</tr>
-<tr class="odd">
-<td style="text-align: left;">(-1.87,-1.61]</td>
-<td style="text-align: right;">300</td>
-<td style="text-align: right;">48</td>
-<td style="text-align: right;">252</td>
-<td style="text-align: left;">16.0%</td>
-<td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">54.6%</td>
-<td style="text-align: left;">26.8%</td>
-<td style="text-align: right;">0.28</td>
-<td style="text-align: left;">55%</td>
-<td style="text-align: left;">21.1%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.07,-1.87]</td>
+<td style="text-align: left;">(-2.03,-1.81]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">53</td>
-<td style="text-align: right;">247</td>
-<td style="text-align: left;">17.7%</td>
+<td style="text-align: right;">43</td>
+<td style="text-align: right;">257</td>
+<td style="text-align: left;">14.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">69.8%</td>
-<td style="text-align: left;">36.1%</td>
-<td style="text-align: right;">0.34</td>
-<td style="text-align: left;">70%</td>
-<td style="text-align: left;">20.2%</td>
+<td style="text-align: left;">66.4%</td>
+<td style="text-align: left;">36.7%</td>
+<td style="text-align: right;">0.30</td>
+<td style="text-align: left;">66%</td>
+<td style="text-align: left;">18.6%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.24,-2.07]</td>
+<td style="text-align: left;">(-2.22,-2.03]</td>
 <td style="text-align: right;">300</td>
 <td style="text-align: right;">34</td>
 <td style="text-align: right;">266</td>
 <td style="text-align: left;">11.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">79.6%</td>
-<td style="text-align: left;">46.1%</td>
-<td style="text-align: right;">0.33</td>
-<td style="text-align: left;">80%</td>
-<td style="text-align: left;">18.5%</td>
+<td style="text-align: left;">76.5%</td>
+<td style="text-align: left;">46.7%</td>
+<td style="text-align: right;">0.30</td>
+<td style="text-align: left;">76%</td>
+<td style="text-align: left;">17.1%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.42,-2.24]</td>
+<td style="text-align: left;">(-2.39,-2.22]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">27</td>
-<td style="text-align: right;">273</td>
-<td style="text-align: left;">9.0%</td>
+<td style="text-align: right;">32</td>
+<td style="text-align: right;">268</td>
+<td style="text-align: left;">10.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">87.4%</td>
-<td style="text-align: left;">56.4%</td>
-<td style="text-align: right;">0.31</td>
-<td style="text-align: left;">87%</td>
-<td style="text-align: left;">16.9%</td>
+<td style="text-align: left;">86.0%</td>
+<td style="text-align: left;">56.7%</td>
+<td style="text-align: right;">0.29</td>
+<td style="text-align: left;">86%</td>
+<td style="text-align: left;">16.1%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-2.62,-2.42]</td>
+<td style="text-align: left;">(-2.61,-2.39]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">15</td>
-<td style="text-align: right;">285</td>
-<td style="text-align: left;">5.0%</td>
+<td style="text-align: right;">20</td>
+<td style="text-align: right;">280</td>
+<td style="text-align: left;">6.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">91.7%</td>
+<td style="text-align: left;">92.0%</td>
 <td style="text-align: left;">67.2%</td>
 <td style="text-align: right;">0.25</td>
 <td style="text-align: left;">92%</td>
-<td style="text-align: left;">15.2%</td>
+<td style="text-align: left;">14.7%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">(-2.91,-2.62]</td>
+<td style="text-align: left;">(-2.89,-2.61]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">16</td>
-<td style="text-align: right;">284</td>
-<td style="text-align: left;">5.3%</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">290</td>
+<td style="text-align: left;">3.3%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">96.3%</td>
-<td style="text-align: left;">77.9%</td>
-<td style="text-align: right;">0.18</td>
-<td style="text-align: left;">96%</td>
-<td style="text-align: left;">14.0%</td>
+<td style="text-align: left;">94.9%</td>
+<td style="text-align: left;">78.1%</td>
+<td style="text-align: right;">0.17</td>
+<td style="text-align: left;">95%</td>
+<td style="text-align: left;">13.3%</td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;">(-3.36,-2.91]</td>
+<td style="text-align: left;">(-3.3,-2.89]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">9</td>
-<td style="text-align: right;">291</td>
-<td style="text-align: left;">3.0%</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;">289</td>
+<td style="text-align: left;">3.7%</td>
 <td style="text-align: left;">10.0%</td>
-<td style="text-align: left;">98.9%</td>
-<td style="text-align: left;">88.8%</td>
-<td style="text-align: right;">0.10</td>
-<td style="text-align: left;">99%</td>
-<td style="text-align: left;">12.7%</td>
+<td style="text-align: left;">98.2%</td>
+<td style="text-align: left;">89.0%</td>
+<td style="text-align: right;">0.09</td>
+<td style="text-align: left;">98%</td>
+<td style="text-align: left;">12.2%</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">[-5.59,-3.36]</td>
+<td style="text-align: left;">[-14,-3.3]</td>
 <td style="text-align: right;">300</td>
-<td style="text-align: right;">4</td>
-<td style="text-align: right;">296</td>
-<td style="text-align: left;">1.3%</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">294</td>
+<td style="text-align: left;">2.0%</td>
 <td style="text-align: left;">10.0%</td>
 <td style="text-align: left;">100.0%</td>
 <td style="text-align: left;">100.0%</td>
 <td style="text-align: right;">0.00</td>
 <td style="text-align: left;">100%</td>
-<td style="text-align: left;">11.6%</td>
+<td style="text-align: left;">11.2%</td>
 </tr>
 </tbody>
 </table>
@@ -20575,7 +22758,7 @@ font-style: inherit;">sum</span>(out<span class="sc" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">$</span>obj_loc)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] 0.9959607</code></pre>
+<pre><code>[1] 0.9897736</code></pre>
 </div>
 </div>
 <p>In this implementation, the tracking of all particle movements throughout the optimization process occurs. This enables visualization of how the swarm converges toward the optimal solution.</p>
@@ -20878,7 +23061,7 @@ font-style: inherit;">%*%</span> mean_returns, <span class="dv" style="color: #A
 background-color: null;
 font-style: inherit;">5</span>))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] "Portfolio returns: 0.00055"</code></pre>
+<pre><code>[1] "Portfolio returns: 0.00061"</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb16" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb16-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -20903,7 +23086,7 @@ font-style: inherit;">$</span>par), <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">5</span>))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] "Portfolio Std dev: 0.00738"</code></pre>
+<pre><code>[1] "Portfolio Std dev: 0.00749"</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb18" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb18-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -20914,7 +23097,7 @@ font-style: inherit;">sum</span>(opt<span class="sc" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">$</span>par)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] 0.9918225</code></pre>
+<pre><code>[1] 0.992162</code></pre>
 </div>
 </div>
 </section>
@@ -21200,7 +23383,7 @@ font-style: inherit;">%*%</span> mean_returns, <span class="dv" style="color: #A
 background-color: null;
 font-style: inherit;">5</span>))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] "Portfolio returns: 0.00087"</code></pre>
+<pre><code>[1] "Portfolio returns: 0.00086"</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb22" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb22-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -21225,7 +23408,7 @@ font-style: inherit;">$</span>par), <span class="dv" style="color: #AD0000;
 background-color: null;
 font-style: inherit;">5</span>))</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] "Portfolio Std dev: 0.00903"</code></pre>
+<pre><code>[1] "Portfolio Std dev: 0.00906"</code></pre>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb24" style="background: #f1f3f5;"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb24-1"><span class="co" style="color: #5E5E5E;
 background-color: null;
@@ -21236,7 +23419,7 @@ font-style: inherit;">sum</span>(opt<span class="sc" style="color: #5E5E5E;
 background-color: null;
 font-style: inherit;">$</span>par)</span></code></pre></div></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>[1] 0.9917746</code></pre>
+<pre><code>[1] 0.9929114</code></pre>
 </div>
 </div>
 <p>Adding the tracking error constraint, not only balances risk and return but also tracks the performance of an equally-weighted benchmark. The <code>lambda2</code> parameter controls the closeness of benchmark tracking - higher values result in portfolios that more closely resemble the benchmark.</p>
